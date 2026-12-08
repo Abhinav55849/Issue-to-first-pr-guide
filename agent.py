@@ -171,6 +171,8 @@ class AgentState:
     terminated: bool = False
     termination_reason: str = ""
     model_used: str = ""
+    fallback_used: bool = False
+    fallback_reason: str = ""
 
     # --- progress callbacks ---
     on_status_update: Callable | None = None
@@ -1319,6 +1321,32 @@ def _run_demo_mode(state: AgentState) -> AgentState:
     return state
 
 
+def _build_resumed_context_note(state: AgentState) -> str:
+    """Summarize verified GitHub context preserved from an earlier failed attempt."""
+    have: list[str] = []
+    if state.issue_data:
+        have.append(f"issue_data (#{state.issue_number}: {state.issue_data.get('title', '')})")
+    if state.repo_meta:
+        have.append(f"repo_meta (default_branch={state.default_branch})")
+    if state.readme_content:
+        have.append("readme_content")
+    if state.contributing_content:
+        have.append("contributing_content")
+    if state.repo_files:
+        have.append(f"repo_files ({len(state.repo_files)} paths)")
+    if state.existing_prs is not None:
+        have.append("existing_prs")
+    if state.fetched_files:
+        have.append(f"fetched_files ({', '.join(list(state.fetched_files.keys())[:5])})")
+    if not have:
+        return ""
+    return (
+        "\n\nContext preserved from previous attempt (already verified in state): "
+        + ", ".join(have)
+        + ". You do not need to re-fetch already-collected items unless needed."
+    )
+
+
 def run_agent(
     issue_url: str,
     api_key: str = "",
@@ -1326,6 +1354,8 @@ def run_agent(
     github_token: str | None = None,
     on_status: Callable | None = None,
     demo_mode: bool = False,
+    fallback_model: str | None = None,
+    resume_state: AgentState | None = None,
 ) -> AgentState:
     """Execute the full agent loop and return the final :class:`AgentState`.
 
@@ -1337,6 +1367,9 @@ def run_agent(
         on_status: Optional callback ``(message: str) -> None`` invoked on each
                    iteration with a human-readable progress string.
         demo_mode: When True, runs completely offline using sanitized demo fixture data.
+        fallback_model: Optional explicitly configured fallback Gemma model name.
+        resume_state: Optional prior partial :class:`AgentState` for the same issue
+                      whose verified GitHub context can be safely preserved on retry.
 
     Returns:
         The populated :class:`AgentState` including the final report (when
@@ -1365,6 +1398,28 @@ def run_agent(
         state.termination_reason = f"Invalid issue URL: {exc}"
         return state
 
+    # Preserve safe intermediate GitHub context when retrying the same issue
+    if (
+        resume_state is not None
+        and resume_state.owner == owner
+        and resume_state.repo == repo
+        and resume_state.issue_number == issue_number
+    ):
+        state.issue_data = resume_state.issue_data
+        state.repo_meta = resume_state.repo_meta
+        state.repo_files = list(resume_state.repo_files)
+        state.default_branch = resume_state.default_branch
+        state.readme_content = resume_state.readme_content
+        state.contributing_content = resume_state.contributing_content
+        state.fetched_files = dict(resume_state.fetched_files)
+        state.existing_prs = resume_state.existing_prs
+        state.findings = list(resume_state.findings)
+        state.warnings = list(resume_state.warnings)
+        state.omitted_context = list(resume_state.omitted_context)
+        state.plan = resume_state.plan
+        state.proposed_diff = resume_state.proposed_diff
+        state.patch_validation = resume_state.patch_validation
+
     # ---- 3. Build system prompt & client -------------------------------------
     registry = build_tool_registry()
     system_prompt = build_agent_system_prompt(registry)
@@ -1385,6 +1440,7 @@ def run_agent(
         f"Issue URL: {issue_url}\n"
         f"Repository: {owner}/{repo}\n"
         f"Issue number: {issue_number}"
+        + _build_resumed_context_note(state)
     )
     state.conversation_history.append({"role": "user", "content": initial_user_msg})
 
@@ -1419,6 +1475,8 @@ def run_agent(
             response, selected_model = generate_content_with_fallback(
                 client,
                 target_model,
+                fallback_model=fallback_model,
+                on_status=lambda msg: _notify_status(state, msg),
                 contents=genai_contents,
                 config=config,
             )
@@ -1432,6 +1490,10 @@ def run_agent(
             break
 
         if selected_model != target_model:
+            state.fallback_used = True
+            state.fallback_reason = (
+                f"Primary model '{target_model}' was unavailable; switched to '{selected_model}'."
+            )
             _notify_status(state, f"Using configured fallback model: {selected_model}")
         state.model_used = selected_model
 

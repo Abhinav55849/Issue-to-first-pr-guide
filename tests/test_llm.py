@@ -323,3 +323,42 @@ def test_fallback_only_uses_explicit_configured_model(monkeypatch):
     assert [call.kwargs["model"] for call in client.models.generate_content.call_args_list] == [
         "primary", "primary", "primary", "approved-fallback"
     ]
+
+
+def test_503_high_demand_exponential_backoff_delays(monkeypatch):
+    """HTTP 503 high demand retries with exponential backoff (1s, 2s) and succeeds."""
+    import llm
+
+    monkeypatch.delenv("GEMMA_FALLBACK_MODEL", raising=False)
+    delays = []
+    monkeypatch.setattr(llm.time, "sleep", delays.append)
+    client = MagicMock()
+    err = Exception("503 UNAVAILABLE: This model is currently experiencing high demand.")
+    client.models.generate_content.side_effect = [err, err, MagicMock(text="recovered")]
+
+    res, model = generate_content_with_fallback(client, "gemma-4-26b-a4b-it", contents="x")
+    assert res.text == "recovered"
+    assert model == "gemma-4-26b-a4b-it"
+    assert delays == [1.0, 2.0]
+
+
+def test_incompatible_cross_provider_fallback_ignored(monkeypatch):
+    """Unrelated cross-provider models (e.g. gpt-4) are never used as silent fallback."""
+    import llm
+
+    monkeypatch.setenv("GEMMA_FALLBACK_MODEL", "gpt-4o")
+    assert llm.get_fallback_model(primary_model="gemma-4-26b-a4b-it") == ""
+
+
+def test_all_configured_models_fail_reports_tried_models(monkeypatch):
+    """When primary and configured fallback both exhaust retries, error names both."""
+    import llm
+
+    monkeypatch.setenv("GEMMA_FALLBACK_MODEL", "gemma-2-9b-it")
+    monkeypatch.setattr(llm.time, "sleep", lambda _d: None)
+    client = MagicMock()
+    err = Exception("503 UNAVAILABLE: This model is currently experiencing high demand.")
+    client.models.generate_content.side_effect = err
+
+    with pytest.raises(RuntimeError, match="Tried models: gemma-4-26b-a4b-it, gemma-2-9b-it"):
+        generate_content_with_fallback(client, "gemma-4-26b-a4b-it", contents="x")

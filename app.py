@@ -7,12 +7,15 @@ Built with Streamlit, GitHub REST API, and Gemma AI via google-genai.
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 from typing import Any
 
 import streamlit as st
 from dotenv import load_dotenv
+
+logger = logging.getLogger(__name__)
 
 # Ensure local modules are accessible
 sys.path.insert(0, os.path.dirname(__file__))
@@ -494,6 +497,8 @@ def init_session_state() -> None:
         st.session_state.analysis_in_progress = False
     if "retry_issue_url" not in st.session_state:
         st.session_state.retry_issue_url = ""
+    if "fallback_model_input" not in st.session_state:
+        st.session_state.fallback_model_input = github_utils.read_secret_or_env("GEMMA_FALLBACK_MODEL")
 
 
 def render_header(api_key_configured: bool) -> None:
@@ -522,10 +527,13 @@ def render_header(api_key_configured: bool) -> None:
 
 
 def render_settings_drawer() -> tuple[str | None, str, str | None]:
-<<<<<<< HEAD
-    """Provide a clean, collapsed configuration drawer for API credentials and model choice."""
-    env_key = github_utils.read_secret_or_env("GEMMA_API_KEY") or github_utils.read_secret_or_env("GEMINI_API_KEY")
+    """Provide a collapsed configuration drawer without exposing configured secrets."""
+    env_key = (
+        github_utils.read_secret_or_env("GEMMA_API_KEY")
+        or github_utils.read_secret_or_env("GEMINI_API_KEY")
+    )
     env_model = github_utils.read_secret_or_env("GEMMA_MODEL", llm.DEFAULT_GEMMA_MODEL)
+    env_fallback = github_utils.read_secret_or_env("GEMMA_FALLBACK_MODEL")
     env_token = github_utils.read_secret_or_env("GITHUB_TOKEN")
 
     with st.expander("⚙️ Provider & API Configuration", expanded=not bool(env_key)):
@@ -544,8 +552,15 @@ def render_settings_drawer() -> tuple[str | None, str, str | None]:
                 "Gemma Model Identifier",
                 value=env_model,
                 placeholder="gemma-2-9b-it",
-                help="Configurable model identifier (e.g., gemma-2-9b-it, gemma-2-27b-it).",
+                help="Configurable model identifier (e.g., gemma-2-9b-it, gemma-4-26b-a4b-it).",
             )
+            fallback_input = st.text_input(
+                "Fallback Gemma Model (Optional)",
+                value=st.session_state.get("fallback_model_input", env_fallback),
+                placeholder="gemma-2-9b-it",
+                help="Optional same-provider fallback model used only if primary retries are exhausted.",
+            )
+            st.session_state.fallback_model_input = (fallback_input or "").strip()
         with col2:
             if env_token:
                 st.caption("✅ GitHub token configured via environment or Streamlit secrets.")
@@ -560,24 +575,11 @@ def render_settings_drawer() -> tuple[str | None, str, str | None]:
                 "Default mode targets public GitHub repositories without a token. "
                 "Keys are read only from st.secrets, environment variables, or this session input."
             )
-=======
-    """Read credentials from Streamlit Secrets/environment without showing them in the UI."""
-    def secret_or_env(name: str, default: str = "") -> str:
-        try:
-            value = st.secrets.get(name, "")
-        except Exception:
-            value = ""
-        return str(value or os.getenv(name, default) or "").strip()
-
-    env_key = secret_or_env("GEMMA_API_KEY") or secret_or_env("GEMINI_API_KEY")
-    env_model = secret_or_env("GEMMA_MODEL", llm.DEFAULT_GEMMA_MODEL)
-    env_token = secret_or_env("GITHUB_TOKEN")
->>>>>>> e9677e8d171c6d06a31cdb8440f22cb7f12f27bf
 
     return (
-        env_key or None,
-        env_model or llm.DEFAULT_GEMMA_MODEL,
-        env_token or None,
+        gemma_key_input.strip() if gemma_key_input else None,
+        model_input.strip() if model_input else llm.DEFAULT_GEMMA_MODEL,
+        github_token_input.strip() if github_token_input else None,
     )
 
 
@@ -684,6 +686,14 @@ def render_guide_sections(
     if is_demo:
         provenance = guide.get("provenance") or demo_fixture.DEMO_PROVENANCE
         st.info(f"⚡ **Offline Demo Mode**: {_ui_text(provenance)}")
+    elif agent_state is not None and getattr(agent_state, "model_used", ""):
+        if getattr(agent_state, "fallback_used", False):
+            st.info(
+                f"ℹ️ **Model Fallback Active**: {_ui_text(agent_state.fallback_reason)} "
+                f"(Provider: Google GenAI · Model: `{_ui_text(agent_state.model_used)}`)"
+            )
+        else:
+            st.caption(f"Provider: Google GenAI · Active Model: `{_ui_text(agent_state.model_used)}`")
 
     # Pre-checks & warnings banner
     warnings = guide.get("warnings") or (agent_state.warnings if agent_state else []) or []
@@ -867,6 +877,7 @@ def render_guide_sections(
                         model_name=target_model,
                         initial_diff=proposed_diff,
                         clone_from_github=True,
+                        fallback_model=st.session_state.get("fallback_model_input") or None,
                     )
                     agent_state.proposed_diff = diff_out
                     agent_state.patch_validation = {
@@ -1012,6 +1023,7 @@ def render_guide_sections(
             file_name=f"contribution-report-{owner}-{repo}-{agent_state.issue_number}.md",
             mime="text/markdown",
             type="secondary",
+            key="download_report_btn",
         )
 
 
@@ -1026,11 +1038,14 @@ def _execute_agent_workflow(
     target_model: str,
     github_token_override: str | None,
     is_demo: bool,
+    fallback_model: str | None = None,
+    resume_state: agent.AgentState | None = None,
 ) -> None:
     """Run the agent workflow inside st.status and populate session state."""
     status_title = "Running offline demo agent..." if is_demo else "Agent analyzing issue & repository..."
-    with st.status(status_title, expanded=True) as status:
-        try:
+    should_rerun = False
+    try:
+        with st.status(status_title, expanded=True) as status:
             def on_status_update(message: str) -> None:
                 status.update(label=message)
 
@@ -1041,45 +1056,66 @@ def _execute_agent_workflow(
                 github_token=github_token_override,
                 on_status=on_status_update,
                 demo_mode=is_demo,
+                fallback_model=fallback_model,
+                resume_state=resume_state,
             )
 
             if agent_state.errors and not agent_state.final_report:
                 status.update(label="Agent encountered errors", state="error")
                 st.session_state.agent_state = agent_state
-                st.session_state.last_error = _safe_ui_error(RuntimeError("; ".join(agent_state.errors)))
+                st.session_state.last_error = _safe_ui_error(
+                    RuntimeError("; ".join(agent_state.errors))
+                )
                 st.session_state.url_input = target_issue_url
-                return
+                st.session_state.retry_issue_url = target_issue_url
+                logger.warning(
+                    "Agent workflow halted with errors for %s: %s",
+                    target_issue_url,
+                    github_utils.redact_secrets("; ".join(agent_state.errors)),
+                )
+                should_rerun = True
+            else:
+                guide = agent_state.final_report or {}
+                raw_files = guide.get("likely_files") or guide.get("files_to_modify") or []
+                normalized_files = []
+                for item in raw_files:
+                    if isinstance(item, str):
+                        normalized_files.append({"path": item, "reason": "Identified by agent."})
+                    elif isinstance(item, dict):
+                        normalized_files.append(item)
 
-            guide = agent_state.final_report or {}
-            raw_files = guide.get("likely_files") or guide.get("files_to_modify") or []
-            normalized_files = []
-            for item in raw_files:
-                if isinstance(item, str):
-                    normalized_files.append({"path": item, "reason": "Identified by agent."})
-                elif isinstance(item, dict):
-                    normalized_files.append(item)
+                verified_files = github_utils.filter_valid_files(
+                    normalized_files, agent_state.repo_files
+                )
 
-            verified_files = github_utils.filter_valid_files(normalized_files, agent_state.repo_files)
+                st.session_state.guide_data = guide
+                st.session_state.issue_meta = agent_state.issue_data
+                st.session_state.repo_files = agent_state.repo_files
+                st.session_state.default_branch = agent_state.default_branch
+                st.session_state.verified_files = verified_files
+                st.session_state.agent_state = agent_state
+                st.session_state.is_demo_run = is_demo
+                st.session_state.last_error = ""
+                st.session_state.retry_issue_url = target_issue_url
 
-            st.session_state.guide_data = guide
-            st.session_state.issue_meta = agent_state.issue_data
-            st.session_state.repo_files = agent_state.repo_files
-            st.session_state.default_branch = agent_state.default_branch
-            st.session_state.verified_files = verified_files
-            st.session_state.agent_state = agent_state
-            st.session_state.is_demo_run = is_demo
-            st.session_state.last_error = ""
-            st.session_state.retry_issue_url = target_issue_url
+                status.update(label="Guide generated successfully!", state="complete")
+                should_rerun = True
 
-            status.update(label="Guide generated successfully!", state="complete")
-            st.rerun()
+    except Exception as exc:
+        logger.warning(
+            "Unhandled error during agent workflow for %s: %s",
+            target_issue_url,
+            github_utils.redact_secrets(str(exc)),
+        )
+        st.session_state.last_error = _safe_ui_error(exc)
+        st.session_state.url_input = target_issue_url
+        st.session_state.retry_issue_url = target_issue_url
+        should_rerun = True
+    finally:
+        st.session_state.analysis_in_progress = False
 
-        except Exception as exc:
-            status.update(label="Failed to generate guide", state="error")
-            st.session_state.last_error = _safe_ui_error(exc)
-            st.session_state.retry_issue_url = target_issue_url
-        finally:
-            st.session_state.analysis_in_progress = False
+    if should_rerun:
+        st.rerun()
 
 
 def _safe_ui_error(exc: Exception) -> str:
@@ -1094,22 +1130,19 @@ def main() -> None:
     """Application main entry point and workflow orchestration."""
     init_session_state()
 
-<<<<<<< HEAD
     # Analysis runs synchronously in this script execution. If Streamlit starts
     # a new execution, no prior analysis call is still running; recover a flag
-    # left behind by a terminated/interrupted execution without a time limit.
+    # left behind by an interrupted execution.
     st.session_state.analysis_in_progress = False
 
     configured_env_key = (
         github_utils.read_secret_or_env("GEMMA_API_KEY")
         or github_utils.read_secret_or_env("GEMINI_API_KEY")
     )
-=======
->>>>>>> e9677e8d171c6d06a31cdb8440f22cb7f12f27bf
     api_key_override, target_model, github_token_override = render_settings_drawer()
-    configured_env_key = api_key_override
 
     active_api_key = api_key_override or configured_env_key
+    fallback_model = st.session_state.get("fallback_model_input") or None
     render_header(api_key_configured=bool(active_api_key))
 
     # If guide already generated, display results interface
@@ -1134,10 +1167,12 @@ def main() -> None:
                 st.session_state.verified_files = []
                 st.session_state.repo_files = []
                 st.session_state.url_input = ""
+                st.session_state.retry_issue_url = ""
                 st.session_state.agent_state = None
                 st.session_state.is_demo_run = False
                 st.session_state.last_error = ""
                 st.session_state.retry_budget_remaining = 2
+                st.session_state.analysis_in_progress = False
                 st.rerun()
         return
 
@@ -1166,12 +1201,18 @@ def main() -> None:
 
     col_btn, col_demo, col_ex = st.columns([1.2, 1.3, 2])
     with col_btn:
-        generate_clicked = st.button("Generate Guide", type="primary")
+        generate_clicked = st.button(
+            "Generate Guide",
+            type="primary",
+            disabled=st.session_state.analysis_in_progress,
+        )
 
     with col_demo:
         demo_clicked = st.button(
             "⚡ Offline Demo",
             type="secondary",
+            key="offline_demo_btn",
+            disabled=st.session_state.analysis_in_progress,
             help="Run offline walkthrough with pallets/flask#4989 (no API key needed)",
         )
 
@@ -1192,7 +1233,8 @@ def main() -> None:
     if st.session_state.last_error:
         st.error(st.session_state.last_error)
         used = getattr(st.session_state.agent_state, "model_used", "") if st.session_state.agent_state else ""
-        st.caption(f"Provider: Google GenAI · Model: {used or target_model}")
+        fb_note = f" · Fallback: {fallback_model}" if fallback_model else ""
+        st.caption(f"Provider: Google GenAI · Model: {used or target_model}{fb_note}")
         rem = st.session_state.retry_budget_remaining
         if rem > 0:
             retry_clicked = st.button(
@@ -1213,17 +1255,22 @@ def main() -> None:
             st.session_state.retry_issue_url if retry_clicked else (issue_url or st.session_state.url_input or "")
         ).strip()
 
+        resume_state: agent.AgentState | None = None
         if retry_clicked:
             if st.session_state.retry_budget_remaining <= 0:
                 st.warning("Retry budget exhausted.")
                 return
             st.session_state.retry_budget_remaining -= 1
+            resume_state = st.session_state.agent_state
         elif generate_clicked:
             st.session_state.retry_budget_remaining = 2
             st.session_state.last_error = ""
             st.session_state.agent_state = None
             st.session_state.guide_data = None
             st.session_state.issue_meta = None
+            st.session_state.verified_files = []
+            st.session_state.repo_files = []
+            st.session_state.url_input = target_issue_url
             st.session_state.retry_issue_url = target_issue_url
 
         if not is_demo:
@@ -1252,6 +1299,8 @@ def main() -> None:
             target_model=target_model,
             github_token_override=github_token_override,
             is_demo=is_demo,
+            fallback_model=fallback_model,
+            resume_state=resume_state,
         )
 
 

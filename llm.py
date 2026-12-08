@@ -11,9 +11,9 @@ import logging
 import os
 import re
 import time
-from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone
-from typing import Any
+from email.utils import parsedate_to_datetime
+from typing import Any, Callable
 
 from dotenv import load_dotenv
 from google import genai
@@ -61,10 +61,31 @@ def get_configured_model(custom_model: str | None = None) -> str:
     return model
 
 
-def get_fallback_model() -> str:
-    """Return an explicitly configured, same-provider fallback model, if any."""
-    fallback = github_utils.read_secret_or_env("GEMMA_FALLBACK_MODEL").strip()
-    return fallback if fallback and fallback != get_configured_model() else ""
+def _is_disallowed_cross_provider_model(model_name: str) -> bool:
+    """Reject obvious unrelated non-Google/non-Gemma provider models as fallback."""
+    lower = model_name.strip().lower()
+    disallowed_prefixes = ("gpt-", "o1-", "o3-", "claude-", "llama-", "mistral-", "command-")
+    return lower.startswith(disallowed_prefixes)
+
+
+def get_fallback_model(
+    primary_model: str | None = None,
+    custom_fallback: str | None = None,
+) -> str:
+    """Return an explicitly configured, compatible fallback model, if any."""
+    raw = (
+        (custom_fallback or "").strip()
+        or github_utils.read_secret_or_env("GEMMA_FALLBACK_MODEL").strip()
+    )
+    if not raw:
+        return ""
+    active_primary = (primary_model or get_configured_model()).strip()
+    if raw == active_primary:
+        return ""
+    if _is_disallowed_cross_provider_model(raw):
+        logger.warning("Ignoring incompatible cross-provider fallback model %r.", raw)
+        return ""
+    return raw
 
 
 def _status_code(exc: Exception) -> int | None:
@@ -104,7 +125,7 @@ def _transient_kind(exc: Exception) -> str | None:
         return None
     if status == 429 or "resource_exhausted" in message or "rate limit" in message or "quota" in message:
         return "rate_limit"
-    if status == 503 or "503" in message or "unavailable" in message:
+    if status == 503 or "503" in message or "unavailable" in message or "high demand" in message or "overloaded" in message:
         return "unavailable"
     if status in (408, 504) or "timeout" in message or "deadline exceeded" in message:
         return "timeout"
@@ -115,14 +136,22 @@ def _transient_kind(exc: Exception) -> str | None:
     return None
 
 
-def generate_content_with_fallback(client: Any, model_name: str, **kwargs: Any) -> tuple[Any, str]:
+def generate_content_with_fallback(
+    client: Any,
+    model_name: str,
+    fallback_model: str | None = None,
+    on_status: Callable[[str], None] | None = None,
+    **kwargs: Any,
+) -> tuple[Any, str]:
     """Call the selected model with bounded transient retries and explicit fallback."""
     models = [model_name]
-    fallback = get_fallback_model()
+    fallback = get_fallback_model(primary_model=model_name, custom_fallback=fallback_model)
     if fallback and fallback != model_name:
         models.append(fallback)
     last_exc: Exception | None = None
-    for model in models:
+    for idx, model in enumerate(models):
+        if idx > 0 and on_status:
+            on_status(f"Primary model unavailable; switching to configured fallback '{model}'...")
         for attempt in range(MAX_TRANSIENT_RETRIES + 1):
             try:
                 response = client.models.generate_content(model=model, **kwargs)
@@ -138,32 +167,45 @@ def generate_content_with_fallback(client: Any, model_name: str, **kwargs: Any) 
                     if delay is None:
                         delay = min(1.0 * (2 ** attempt), 8.0)
                     logger.warning("Temporary LLM %s failure for %s; retry %d/%d in %.1fs", kind, model, attempt + 1, MAX_TRANSIENT_RETRIES, delay)
+                    if on_status:
+                        on_status(
+                            f"Temporary {kind} from '{model}'; retrying in {delay:.1f}s "
+                            f"({attempt + 1}/{MAX_TRANSIENT_RETRIES})..."
+                        )
                     time.sleep(delay)
                     continue
                 logger.warning("LLM %s retries exhausted for configured model %s", kind, model)
                 break
     assert last_exc is not None
-    raise RuntimeError(_friendly_model_error(last_exc, models[-1], exhausted=True)) from last_exc
+    raise RuntimeError(_friendly_model_error(last_exc, models[-1], exhausted=True, tried_models=models)) from last_exc
 
 
-def _friendly_model_error(exc: Exception, model: str, exhausted: bool = False) -> str:
+def _friendly_model_error(
+    exc: Exception,
+    model: str,
+    exhausted: bool = False,
+    tried_models: list[str] | None = None,
+) -> str:
     kind = _transient_kind(exc)
+    tried_note = ""
+    if exhausted and tried_models and len(tried_models) > 1:
+        tried_note = f" Tried models: {', '.join(tried_models)}."
     if kind == "rate_limit":
-        return f"Model '{model}' rate limit or quota exceeded. Wait a little and retry."
+        return f"Model '{model}' rate limit or quota exceeded. Wait a little and retry.{tried_note}"
     if kind == "unavailable":
-        return f"Model '{model}' is temporarily unavailable after bounded retries. Please try again later."
+        return f"Model '{model}' is temporarily unavailable due to high demand after bounded retries. Please try again later.{tried_note}"
     if kind == "timeout":
-        return f"The request to model '{model}' timed out after bounded retries. Please try again."
+        return f"The request to model '{model}' timed out after bounded retries. Please try again.{tried_note}"
     if kind == "server_error":
-        return f"The provider for model '{model}' is temporarily failing. Please try again later."
+        return f"The provider for model '{model}' is temporarily failing. Please try again later.{tried_note}"
     status = _status_code(exc)
     if status == 401 or any(t in str(exc).lower() for t in ("unauthenticated", "api_key", "invalid api key")):
         return "Model provider authentication failed. Check the configured API key."
     if status == 403 or "permission_denied" in str(exc).lower():
         return f"Access denied for model '{model}'. Check the key's model permissions."
     if status == 404 or "not_found" in str(exc).lower():
-        return f"Configured model '{model}' was not found. Check GEMMA_MODEL configuration."
-    return f"Request to model '{model}' failed. Check provider settings and try again."
+        return f"Configured model '{model}' was not found. Check GEMMA_MODEL configuration.{tried_note}"
+    return f"Request to model '{model}' failed. Check provider settings and try again.{tried_note}"
 
 
 def get_gemma_client(api_key: str | None = None) -> genai.Client:
@@ -399,6 +441,7 @@ def generate_contribution_guide(
     api_key: str | None = None,
     model_name: str | None = None,
     verify_model: bool = False,
+    fallback_model: str | None = None,
 ) -> dict[str, Any]:
     """Generate a validated contribution guide using the configured Gemma model and GenAI SDK.
 
@@ -424,6 +467,7 @@ def generate_contribution_guide(
         response, selected_model = generate_content_with_fallback(
             client,
             target_model,
+            fallback_model=fallback_model,
             contents=prompt,
             config=config,
         )

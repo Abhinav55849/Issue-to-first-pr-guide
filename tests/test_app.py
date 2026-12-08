@@ -190,3 +190,39 @@ def test_render_guide_sections_escapes_html(mock_markdown, mock_code):
     assert "<b>bad</b>" not in html_blobs
     assert "&lt;b&gt;bad&lt;/b&gt;" in html_blobs
     assert "<img src=x>" not in html_blobs
+
+
+def test_github_css_dark_header_and_blue_action_buttons():
+    """Verify dark Streamlit top header CSS and blue styling for Offline Demo and Download buttons."""
+    css = app.GITHUB_CSS
+    assert 'header[data-testid="stHeader"]' in css
+    assert "background-color: var(--gh-bg)" in css
+    assert '[data-testid="stAppDeployButton"]' in css
+    assert "div.st-key-offline_demo_btn button" in css
+    assert "div.st-key-download_report_btn button" in css
+    assert 'div[data-testid="stDownloadButton"] > button' in css
+    assert "--gh-blue-bg: #1F6FEB" in css
+
+
+def test_streamlit_config_toml_dark_theme():
+    """Verify .streamlit/config.toml enforces the matching dark theme."""
+    from pathlib import Path
+
+    cfg_path = Path(app.__file__).resolve().parent / ".streamlit" / "config.toml"
+    assert cfg_path.exists()
+    content = cfg_path.read_text(encoding="utf-8")
+    assert 'base = "dark"' in content
+    assert 'backgroundColor = "#0D1117"' in content
+
+
+def test_safe_ui_error_redacts_secrets_and_hides_traces():
+    """UI error formatting never leaks API keys or raw Python/SDK stack traces."""
+    raw = RuntimeError("Traceback (most recent call last): google.api_core key=AIzaSy12345678901234567890123456789012345")
+    safe = app._safe_ui_error(raw)
+    assert "AIzaSy" not in safe
+    assert "Traceback" not in safe
+
+    friendly = RuntimeError("Model failed with ghp_123456789012345678901234567890123456")
+    safe_friendly = app._safe_ui_error(friendly)
+    assert "ghp_" not in safe_friendly
+    assert "[REDACTED]" in safe_friendly

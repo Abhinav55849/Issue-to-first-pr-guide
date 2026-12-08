@@ -471,3 +471,92 @@ def test_run_agent_does_not_retry_exhausted_tools(mock_get_issue, mock_get_clien
 
     assert mock_get_issue.call_count == state.max_retries_per_tool
     assert state.tool_retry_counts["get_issue"] == state.max_retries_per_tool
+
+
+@patch("agent.get_gemma_client")
+def test_agent_transient_503_does_not_burn_iteration_budget(mock_get_client, monkeypatch):
+    """Temporary 503 retries happen inside a single turn without burning iteration budget."""
+    import llm
+
+    monkeypatch.delenv("GEMMA_FALLBACK_MODEL", raising=False)
+    monkeypatch.setattr(llm.time, "sleep", lambda _d: None)
+
+    mock_client = MagicMock()
+    mock_get_client.return_value = mock_client
+
+    err_503 = Exception("503 UNAVAILABLE: This model is currently experiencing high demand.")
+    turn1 = MagicMock()
+    turn1.text = json.dumps({
+        "action": "summarize_results",
+        "args": {
+            "report": {
+                "summary": "Recovered after transient 503s.",
+                "likely_files": [],
+                "steps": ["Step 1: Inspect issue"],
+                "pr_title": "fix: demo",
+                "pr_description": "desc",
+            }
+        },
+    })
+    mock_client.models.generate_content.side_effect = [err_503, err_503, turn1]
+
+    state = run_agent(
+        issue_url="https://github.com/pallets/flask/issues/4989",
+        api_key="mock-key",
+        model_name="gemma-4-26b-a4b-it",
+    )
+    assert state.terminated
+    assert state.iteration == 1
+    assert state.final_report is not None
+    assert state.errors == []
+
+
+@patch("agent.get_gemma_client")
+def test_agent_fallback_and_resume_state(mock_get_client, monkeypatch):
+    """Fallback model sets fallback_used/reason, and resume_state preserves valid GitHub context."""
+    import llm
+
+    monkeypatch.setattr(llm.time, "sleep", lambda _d: None)
+    mock_client = MagicMock()
+    mock_get_client.return_value = mock_client
+
+    err_503 = Exception("503 UNAVAILABLE")
+    turn = MagicMock()
+    turn.text = json.dumps({
+        "action": "summarize_results",
+        "args": {
+            "report": {
+                "summary": "Completed via fallback model.",
+                "likely_files": [{"path": "src/flask/config.py", "reason": "Verified"}],
+                "steps": ["Step 1: Edit config.py"],
+                "pr_title": "fix: config",
+                "pr_description": "desc",
+            }
+        },
+    })
+    mock_client.models.generate_content.side_effect = [err_503, err_503, err_503, turn]
+
+    prior = AgentState(
+        owner="pallets",
+        repo="flask",
+        issue_number=4989,
+        issue_data={"owner": "pallets", "repo": "flask", "number": 4989, "title": "Mode", "body": "Body"},
+        repo_files=["src/flask/config.py"],
+        readme_content="# Flask",
+        errors=["Previous 503 error"],
+    )
+
+    state = run_agent(
+        issue_url="https://github.com/pallets/flask/issues/4989",
+        api_key="mock-key",
+        model_name="gemma-4-26b-a4b-it",
+        fallback_model="gemma-2-9b-it",
+        resume_state=prior,
+    )
+    assert state.terminated
+    assert state.fallback_used is True
+    assert state.model_used == "gemma-2-9b-it"
+    assert "gemma-4-26b-a4b-it" in state.fallback_reason
+    assert state.repo_files == ["src/flask/config.py"]
+    assert state.readme_content == "# Flask"
+    assert state.errors == []

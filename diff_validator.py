@@ -475,6 +475,7 @@ def _request_model_diff(
     client: Any,
     model_name: str,
     prompt: str,
+    fallback_model: str | None = None,
 ) -> str:
     """Ask Gemma to generate or fix a unified diff."""
     system_instruction = (
@@ -492,6 +493,7 @@ def _request_model_diff(
     response, _selected_model = generate_content_with_fallback(
         client,
         model_name,
+        fallback_model=fallback_model,
         contents=prompt,
         config=config,
     )
@@ -513,6 +515,7 @@ def generate_and_validate_diff(
     repo_dir: str | Path | None = None,
     clone_from_github: bool = False,
     max_corrections: int = MAX_DIFF_CORRECTION_ATTEMPTS,
+    fallback_model: str | None = None,
 ) -> tuple[str, PatchValidationResult]:
     """Generate a unified diff (if needed), validate it, and run up to 2 model correction attempts.
 
@@ -595,7 +598,9 @@ def generate_and_validate_diff(
             "grounded strictly in the inspected files above."
         )
         try:
-            current_diff = _request_model_diff(_get_client(), target_model, initial_prompt)
+            current_diff = _request_model_diff(
+                _get_client(), target_model, initial_prompt, fallback_model=fallback_model
+            )
         except Exception as exc:
             err = github_utils.redact_secrets(str(exc))
             return "", PatchValidationResult(
@@ -634,7 +639,9 @@ def generate_and_validate_diff(
             'Respond strictly with JSON: {"diff": "<corrected unified diff>"}'
         )
         try:
-            corrected = _request_model_diff(_get_client(), target_model, repair_prompt)
+            corrected = _request_model_diff(
+                _get_client(), target_model, repair_prompt, fallback_model=fallback_model
+            )
         except Exception as exc:
             err = github_utils.redact_secrets(str(exc))
             result.errors.append(f"Correction attempt {corrections_used} failed: {err}")
