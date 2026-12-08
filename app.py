@@ -35,6 +35,23 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
+# Hide the in-app Streamlit header/toolbar area where supported.
+# Note: this cannot hide the browser chrome or Streamlit Cloud's outer page UI.
+st.markdown(
+    """
+    <style>
+        header[data-testid="stHeader"] {
+            background: transparent !important;
+        }
+
+        div[data-testid="stToolbar"] {
+            display: none !important;
+        }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
 # GitHub-inspired styling
 GITHUB_CSS = """
 <style>
@@ -505,6 +522,7 @@ def render_header(api_key_configured: bool) -> None:
 
 
 def render_settings_drawer() -> tuple[str | None, str, str | None]:
+<<<<<<< HEAD
     """Provide a clean, collapsed configuration drawer for API credentials and model choice."""
     env_key = github_utils.read_secret_or_env("GEMMA_API_KEY") or github_utils.read_secret_or_env("GEMINI_API_KEY")
     env_model = github_utils.read_secret_or_env("GEMMA_MODEL", llm.DEFAULT_GEMMA_MODEL)
@@ -542,11 +560,24 @@ def render_settings_drawer() -> tuple[str | None, str, str | None]:
                 "Default mode targets public GitHub repositories without a token. "
                 "Keys are read only from st.secrets, environment variables, or this session input."
             )
+=======
+    """Read credentials from Streamlit Secrets/environment without showing them in the UI."""
+    def secret_or_env(name: str, default: str = "") -> str:
+        try:
+            value = st.secrets.get(name, "")
+        except Exception:
+            value = ""
+        return str(value or os.getenv(name, default) or "").strip()
+
+    env_key = secret_or_env("GEMMA_API_KEY") or secret_or_env("GEMINI_API_KEY")
+    env_model = secret_or_env("GEMMA_MODEL", llm.DEFAULT_GEMMA_MODEL)
+    env_token = secret_or_env("GITHUB_TOKEN")
+>>>>>>> e9677e8d171c6d06a31cdb8440f22cb7f12f27bf
 
     return (
-        gemma_key_input.strip() if gemma_key_input else None,
-        model_input.strip() if model_input else llm.DEFAULT_GEMMA_MODEL,
-        github_token_input.strip() if github_token_input else None,
+        env_key or None,
+        env_model or llm.DEFAULT_GEMMA_MODEL,
+        env_token or None,
     )
 
 
@@ -1063,6 +1094,7 @@ def main() -> None:
     """Application main entry point and workflow orchestration."""
     init_session_state()
 
+<<<<<<< HEAD
     # Analysis runs synchronously in this script execution. If Streamlit starts
     # a new execution, no prior analysis call is still running; recover a flag
     # left behind by a terminated/interrupted execution without a time limit.
@@ -1072,7 +1104,10 @@ def main() -> None:
         github_utils.read_secret_or_env("GEMMA_API_KEY")
         or github_utils.read_secret_or_env("GEMINI_API_KEY")
     )
+=======
+>>>>>>> e9677e8d171c6d06a31cdb8440f22cb7f12f27bf
     api_key_override, target_model, github_token_override = render_settings_drawer()
+    configured_env_key = api_key_override
 
     active_api_key = api_key_override or configured_env_key
     render_header(api_key_configured=bool(active_api_key))
