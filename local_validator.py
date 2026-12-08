@@ -14,6 +14,7 @@ Strict safety guarantees:
 from __future__ import annotations
 
 import os
+import importlib.util
 import re
 import shutil
 import stat
@@ -176,6 +177,25 @@ def build_sanitized_test_env(sandbox_home: str) -> dict[str, str]:
             if val:
                 env[win_var] = val
     return env
+
+
+def _stage_pytest_pygments(sandbox_home: str) -> str | None:
+    """Stage only Pygments for isolated pytest runs when it lives in user site-packages.
+
+    ``PYTHONNOUSERSITE`` keeps the test process away from arbitrary user-installed
+    packages. Some Python installs place pytest in system site-packages but its
+    Pygments dependency only in user site-packages, so stage that one dependency
+    into the disposable sandbox and expose only that directory via PYTHONPATH.
+    """
+    spec = importlib.util.find_spec("pygments")
+    if not spec or not spec.submodule_search_locations:
+        return None
+    source = Path(next(iter(spec.submodule_search_locations)))
+    staged_root = Path(sandbox_home) / "python-packages"
+    staged_package = staged_root / "pygments"
+    staged_root.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(source, staged_package, dirs_exist_ok=True)
+    return str(staged_root)
 
 
 def _force_remove_readonly(func: Any, path: str, exc_info: Any) -> None:
@@ -427,6 +447,10 @@ def run_local_validation(
         # 3. Execute allowlisted test command with restricted env & timeout
         argv = list(ALLOWED_TEST_COMMANDS[command])
         sanitized_env = build_sanitized_test_env(sandbox_home)
+        if command.startswith("python -m pytest"):
+            staged_packages = _stage_pytest_pygments(sandbox_home)
+            if staged_packages:
+                sanitized_env["PYTHONPATH"] = staged_packages
         preexec = _apply_resource_limits()
         run_kwargs: dict[str, Any] = {
             "cwd": repo_workdir,

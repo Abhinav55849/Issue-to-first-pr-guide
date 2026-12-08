@@ -1435,6 +1435,18 @@ def run_agent(
         return state
 
     target_model = get_provider_model(selected_provider, model_name)
+    groq_tools = None
+    if selected_provider == "groq":
+        groq_tools = []
+        for tool in registry.values():
+            properties = {}
+            required = []
+            for param in tool.params:
+                kind = "object" if param.param_type in {"dict", "dict[str, Any]"} else "integer" if param.param_type == "int" else "array" if param.param_type.startswith("list") else "string"
+                properties[param.name] = {"type": kind, "description": param.description}
+                if param.required:
+                    required.append(param.name)
+            groq_tools.append({"type": "function", "function": {"name": tool.name, "description": tool.description, "parameters": {"type": "object", "properties": properties, "required": required}}})
 
     # Seed the conversation with the initial user message.
     initial_user_msg = (
@@ -1460,6 +1472,9 @@ def run_agent(
         # -- 4a. Call model ----------------------------------------------------
         genai_contents: list[types.Content] = []
         for msg in state.conversation_history:
+            if selected_provider == "groq" and "_groq_message" in msg:
+                genai_contents.append(msg)
+                continue
             role = "model" if msg["role"] == "assistant" else "user"
             genai_contents.append(
                 types.Content(
@@ -1481,6 +1496,7 @@ def run_agent(
                 on_status=lambda msg: _notify_status(state, msg),
                 contents=genai_contents,
                 config=config,
+                **({"tools": groq_tools, "tool_choice": "auto"} if groq_tools else {}),
             )
         except Exception as exc:
             err_msg = redact_sensitive_data(str(exc))
@@ -1500,8 +1516,25 @@ def run_agent(
         state.model_used = selected_model
 
         raw_text = ""
+        tool_calls = getattr(response, "tool_calls", None)
+        if not isinstance(tool_calls, (list, tuple)):
+            tool_calls = []
         if response and hasattr(response, "text") and response.text:
             raw_text = response.text.strip()
+
+        if tool_calls:
+            call = tool_calls[0]  # GPT-OSS tools execute serially.
+            function = getattr(call, "function", None)
+            name = getattr(function, "name", None)
+            arguments = getattr(function, "arguments", "{}")
+            try:
+                args = json.loads(arguments) if isinstance(arguments, str) else arguments
+                raw_text = json.dumps({"action": name, "args": args})
+            except (TypeError, json.JSONDecodeError):
+                raw_text = ""
+            assistant_message = getattr(response, "assistant_message", None)
+            if assistant_message is not None and selected_provider == "groq":
+                state.conversation_history.append({"role": "assistant", "_groq_message": {"role": "assistant", "content": getattr(assistant_message, "content", None), "tool_calls": [call.model_dump() if hasattr(call, "model_dump") else call]}})
 
         if not raw_text:
             state.errors.append(f"Model returned empty output on iteration {state.iteration}.")
@@ -1597,7 +1630,11 @@ def run_agent(
 
         # -- 4i. Feed success result back into conversation --------------------
         context_str = format_tool_result_for_context(action.action, result)
-        state.conversation_history.append({"role": "user", "content": context_str})
+        if tool_calls and selected_provider == "groq":
+            call = tool_calls[0]
+            state.conversation_history.append({"role": "assistant", "_groq_message": {"role": "tool", "tool_call_id": getattr(call, "id", ""), "content": context_str}})
+        else:
+            state.conversation_history.append({"role": "user", "content": context_str})
 
         # Record finding
         state.findings.append(

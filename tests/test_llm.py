@@ -440,6 +440,45 @@ def test_gpt_oss_request_disables_parallel_tools_and_validates_reasoning_effort(
     assert request["tool_choice"] == "auto"
 
 
+def test_groq_tool_choice_is_auto_with_tools_and_omitted_without_tools():
+    import llm
+
+    client = MagicMock()
+    client.chat.completions.create.return_value = MagicMock(choices=[MagicMock(message=MagicMock(content="ok", tool_calls=[]))])
+    adapter = llm._GroqModels(client)
+    adapter.generate_content(model="llama-3.3-70b-versatile", contents="task", tools=[{"type": "function", "function": {"name": "act"}}])
+    assert client.chat.completions.create.call_args.kwargs["tool_choice"] == "auto"
+    adapter.generate_content(model="llama-3.3-70b-versatile", contents="task")
+    assert "tool_choice" not in client.chat.completions.create.call_args.kwargs
+
+
+def test_groq_explicit_tool_restriction_is_preserved():
+    import llm
+
+    client = MagicMock()
+    client.chat.completions.create.return_value = MagicMock(choices=[MagicMock(message=MagicMock(content="ok", tool_calls=[]))])
+    llm._GroqModels(client).generate_content(model="llama-3.3-70b-versatile", contents="task", tools=[{"type": "function", "function": {"name": "allowed"}}], tool_choice={"type": "function", "function": {"name": "allowed"}})
+    assert client.chat.completions.create.call_args.kwargs["tool_choice"] == {"type": "function", "function": {"name": "allowed"}}
+
+
+def test_gpt_oss_tool_call_and_follow_up_messages_are_preserved():
+    import llm
+
+    call = MagicMock(id="call_1", model_dump=lambda: {"id": "call_1", "type": "function", "function": {"name": "act", "arguments": "{}"}})
+    message = MagicMock(content=None, tool_calls=[call])
+    client = MagicMock()
+    client.chat.completions.create.return_value = MagicMock(choices=[MagicMock(message=message)])
+    adapter = llm._GroqModels(client)
+    response = adapter.generate_content(model="openai/gpt-oss-20b", contents="task", tools=[{"type": "function", "function": {"name": "act"}}], tool_choice="auto")
+    assert response.tool_calls[0] is call
+    assert client.chat.completions.create.call_args.kwargs["parallel_tool_calls"] is False
+    adapter.generate_content(model="openai/gpt-oss-20b", contents=[{"_groq_message": {"role": "assistant", "content": None, "tool_calls": [call.model_dump()]}}, {"_groq_message": {"role": "tool", "tool_call_id": "call_1", "content": "done"}}])
+    assert client.chat.completions.create.call_args.kwargs["messages"][-2:] == [
+        {"role": "assistant", "content": None, "tool_calls": [call.model_dump()]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "done"},
+    ]
+
+
 def test_http_400_reports_sanitized_provider_parameter_and_message():
     import llm
 

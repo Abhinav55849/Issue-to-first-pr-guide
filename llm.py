@@ -107,6 +107,9 @@ class _GroqModels:
         system = getattr(config, "system_instruction", None)
         system_text = self._text(system).strip() if system else ""
         for item in contents if isinstance(contents, (list, tuple)) else [contents]:
+            if isinstance(item, dict) and item.get("_groq_message"):
+                messages.append(item["_groq_message"])
+                continue
             role = getattr(item, "role", "user")
             mapped_role = "assistant" if role == "model" else role
             content = self._text(item)
@@ -138,6 +141,8 @@ class _GroqModels:
             "include_reasoning", "parallel_tool_calls",
         }
         request_options = {key: value for key, value in kwargs.items() if key in allowed}
+        if request_options.get("tools") and "tool_choice" not in request_options:
+            request_options["tool_choice"] = "auto"
         if gpt_oss:
             request_options.pop("reasoning_format", None)
             request_options.pop("temperature", None)
@@ -158,7 +163,12 @@ class _GroqModels:
                     sorted(key for key in params if key not in {"model", "messages"}),
                 )
             raise
-        return type("LLMResponse", (), {"text": completion.choices[0].message.content or ""})()
+        message = completion.choices[0].message
+        return type("LLMResponse", (), {
+            "text": message.content or "",
+            "tool_calls": getattr(message, "tool_calls", None) or [],
+            "assistant_message": message,
+        })()
 
 
 class _GroqClient:
