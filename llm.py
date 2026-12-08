@@ -123,12 +123,41 @@ class _GroqModels:
             # user turn, while still avoiding a Groq system-role message.
             messages.insert(0, {"role": "user", "content": system_text})
         params: dict[str, Any] = {"model": model, "messages": messages}
+        gpt_oss = model.strip().lower() in {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}
         if config is not None:
-            if getattr(config, "temperature", None) is not None:
+            if getattr(config, "temperature", None) is not None and not gpt_oss:
                 params["temperature"] = config.temperature
             if getattr(config, "response_mime_type", None) == "application/json":
                 params["response_format"] = {"type": "json_object"}
-        completion = self.client.chat.completions.create(**params, **kwargs)
+        # Gemini's per-call temperature (agent uses 0.15) is not portable to
+        # GPT-OSS. Omit it so Groq applies its model default. Do not let SDK
+        # options from another provider bleed into the Groq request.
+        allowed = {
+            "temperature", "top_p", "max_tokens", "max_completion_tokens",
+            "response_format", "tools", "tool_choice", "reasoning_effort",
+            "include_reasoning", "parallel_tool_calls",
+        }
+        request_options = {key: value for key, value in kwargs.items() if key in allowed}
+        if gpt_oss:
+            request_options.pop("reasoning_format", None)
+            request_options.pop("temperature", None)
+            effort = request_options.get("reasoning_effort")
+            if effort is not None and effort not in {"low", "medium", "high"}:
+                request_options.pop("reasoning_effort")
+            if "tools" in request_options:
+                request_options["parallel_tool_calls"] = False
+        params.update(request_options)
+        try:
+            completion = self.client.chat.completions.create(**params)
+        except Exception as exc:
+            if _status_code(exc) == 400:
+                parameter, detail = _provider_error_detail(exc)
+                logger.warning(
+                    "Groq request rejected for model %s; rejected parameter=%s; provider error=%s; request option names=%s",
+                    model, parameter or "unknown", detail or "unavailable",
+                    sorted(key for key in params if key not in {"model", "messages"}),
+                )
+            raise
         return type("LLMResponse", (), {"text": completion.choices[0].message.content or ""})()
 
 
@@ -184,6 +213,23 @@ def _status_code(exc: Exception) -> int | None:
             pass
     match = re.search(r"(?<!\d)(401|403|404|408|429|500|502|503|504)(?!\d)", str(exc))
     return int(match.group(1)) if match else None
+
+
+def _provider_error_detail(exc: Exception) -> tuple[str | None, str]:
+    """Return a bounded, credential-redacted provider message and parameter name."""
+    body = getattr(exc, "body", None)
+    error = body.get("error", body) if isinstance(body, dict) else {}
+    param = error.get("param") if isinstance(error, dict) else None
+    message = error.get("message") if isinstance(error, dict) else None
+    if not message:
+        message = str(exc)
+    message = str(message)[:500]
+    # Provider errors can echo invalid values, and occasionally snippets of a
+    # request. Keep the readable explanation while removing quoted payloads.
+    message = re.sub(r"(['\"]).*?\1", "[REDACTED VALUE]", message)
+    message = re.sub(r"(?i)bearer\s+\S+", "Bearer [REDACTED]", message)
+    message = re.sub(r"\b(gsk_[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{12,})\b", "[REDACTED]", message)
+    return (str(param)[:80] if param else None, message)
 
 
 def _retry_after(exc: Exception) -> float | None:
@@ -296,7 +342,11 @@ def _friendly_model_error(
     if status == 404 or "not_found" in str(exc).lower():
         return f"Configured model '{model}' was not found. Check GEMMA_MODEL configuration.{tried_note}"
     if status == 400:
-        return f"The provider rejected the request for model '{model}' (HTTP 400). Check the model's supported request options.{tried_note}"
+        parameter, detail = _provider_error_detail(exc)
+        cause = f" Rejected parameter: '{parameter}'." if parameter else ""
+        provider_detail = f" Provider message: {detail}." if detail else ""
+        return (f"The provider rejected the request for model '{model}' (HTTP 400)."
+                f"{cause}{provider_detail} Check the model's supported request options.{tried_note}")
     return f"Request to model '{model}' failed. Check provider settings and try again.{tried_note}"
 
 

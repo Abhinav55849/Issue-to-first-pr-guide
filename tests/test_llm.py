@@ -397,6 +397,63 @@ def test_groq_adapter_uses_chat_completions_without_google_only_config():
     assert "response_mime_type" not in request
 
 
+def test_gpt_oss_request_omits_gemini_temperature_and_keeps_json_mode():
+    import llm
+
+    create = MagicMock(return_value=MagicMock(choices=[MagicMock(message=MagicMock(content='{"action":"summarize_results"}'))]))
+    client = MagicMock()
+    client.chat.completions.create = create
+    config = MagicMock(system_instruction="instructions", temperature=0.15, response_mime_type="application/json")
+    response = llm._GroqModels(client).generate_content(
+        model="openai/gpt-oss-20b",
+        contents=[MagicMock(role="user", parts=[MagicMock(text="task")])],
+        config=config,
+        reasoning_format="parsed",
+        reasoning_effort="default",
+        metadata={"gemini": True},
+    )
+    request = create.call_args.kwargs
+    assert response.text == '{"action":"summarize_results"}'
+    assert "temperature" not in request
+    assert request["response_format"] == {"type": "json_object"}
+    assert "reasoning_format" not in request
+    assert "reasoning_effort" not in request
+    assert "metadata" not in request
+
+
+def test_gpt_oss_request_disables_parallel_tools_and_validates_reasoning_effort():
+    import llm
+
+    client = MagicMock()
+    client.chat.completions.create.return_value = MagicMock(choices=[MagicMock(message=MagicMock(content="ok"))])
+    llm._GroqModels(client).generate_content(
+        model="openai/gpt-oss-20b", contents="task",
+        tools=[{"type": "function", "function": {"name": "act"}}],
+        tool_choice="auto", parallel_tool_calls=True, reasoning_effort="high",
+        include_reasoning=True, reasoning_format="hidden",
+    )
+    request = client.chat.completions.create.call_args.kwargs
+    assert request["parallel_tool_calls"] is False
+    assert request["reasoning_effort"] == "high"
+    assert "reasoning_format" not in request
+    assert request["include_reasoning"] is True
+    assert request["tool_choice"] == "auto"
+
+
+def test_http_400_reports_sanitized_provider_parameter_and_message():
+    import llm
+
+    error = Exception("Bad Request: gsk_supersecretvalue")
+    error.status_code = 400
+    error.body = {"error": {"message": "unsupported parameter 'temperature': gsk_supersecretvalue", "param": "temperature"}}
+    client = MagicMock()
+    client.models.generate_content.side_effect = error
+    with pytest.raises(RuntimeError, match="Rejected parameter: 'temperature'.*unsupported parameter") as caught:
+        generate_content_with_fallback(client, "openai/gpt-oss-20b", contents="sensitive prompt")
+    assert "gsk_supersecretvalue" not in str(caught.value)
+    assert "sensitive prompt" not in str(caught.value)
+
+
 def test_provider_client_initialization_preserves_google_and_groq(monkeypatch):
     import llm
 
