@@ -374,8 +374,52 @@ def test_groq_response_adapter_maps_json_and_messages(monkeypatch):
     config = MagicMock(system_instruction="system", temperature=0.15, response_mime_type="application/json")
     response = adapter.generate_content(model="llama-3.3-70b-versatile", contents=[MagicMock(role="user", parts=[MagicMock(text="go")])], config=config)
     assert response.text == '{"action":"summarize_results"}'
-    assert create.call_args.kwargs["messages"] == [{"role": "system", "content": "system"}, {"role": "user", "content": "go"}]
+    assert create.call_args.kwargs["messages"] == [{"role": "user", "content": "system\n\ngo"}]
     assert create.call_args.kwargs["response_format"] == {"type": "json_object"}
+
+
+def test_groq_adapter_uses_chat_completions_without_google_only_config():
+    import llm
+
+    create = MagicMock(return_value=MagicMock(choices=[MagicMock(message=MagicMock(content="ok"))]))
+    client = MagicMock()
+    client.chat.completions.create = create
+    config = MagicMock(system_instruction="instructions", temperature=0.2, response_mime_type=None)
+    llm._GroqModels(client).generate_content(
+        model="openai/gpt-oss-20b",
+        contents=[MagicMock(role="user", parts=[MagicMock(text="task")])],
+        config=config,
+    )
+    request = create.call_args.kwargs
+    assert request["model"] == "openai/gpt-oss-20b"
+    assert request["messages"] == [{"role": "user", "content": "instructions\n\ntask"}]
+    assert "system_instruction" not in request
+    assert "response_mime_type" not in request
+
+
+def test_provider_client_initialization_preserves_google_and_groq(monkeypatch):
+    import llm
+
+    google_client = MagicMock()
+    groq_client = MagicMock()
+    monkeypatch.setattr(llm.genai, "Client", MagicMock(return_value=google_client))
+    monkeypatch.setattr(llm, "_GroqClient", MagicMock(return_value=groq_client))
+    assert llm.get_llm_client("google", "google-test-key") is google_client
+    assert llm.get_llm_client("groq", "groq-test-key") is groq_client
+    llm.genai.Client.assert_called_once_with(api_key="google-test-key")
+    llm._GroqClient.assert_called_once_with("groq-test-key")
+
+
+def test_http_400_error_is_actionable_without_echoing_provider_body():
+    import llm
+
+    error = Exception("unsupported parameter; secret gsk_supersecretvalue")
+    error.status_code = 400
+    client = MagicMock()
+    client.models.generate_content.side_effect = error
+    with pytest.raises(RuntimeError, match="HTTP 400.*supported request options") as caught:
+        generate_content_with_fallback(client, "openai/gpt-oss-20b", contents="task")
+    assert "gsk_supersecretvalue" not in str(caught.value)
 
 
 @pytest.mark.parametrize("status, message, expected", [(429, "rate limit", "rate limit or quota"), (503, "server error", "temporarily unavailable"), (401, "invalid api key", "authentication failed")])

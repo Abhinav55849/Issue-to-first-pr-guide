@@ -105,11 +105,23 @@ class _GroqModels:
     def generate_content(self, *, model: str, contents: Any, config: Any = None, **kwargs: Any) -> Any:
         messages = []
         system = getattr(config, "system_instruction", None)
-        if system:
-            messages.append({"role": "system", "content": self._text(system)})
+        system_text = self._text(system).strip() if system else ""
         for item in contents if isinstance(contents, (list, tuple)) else [contents]:
             role = getattr(item, "role", "user")
-            messages.append({"role": "assistant" if role == "model" else role, "content": self._text(item)})
+            mapped_role = "assistant" if role == "model" else role
+            content = self._text(item)
+            # GPT OSS on Groq is more reliable when instructions are included in
+            # a user message; its reasoning API guidance advises against system
+            # messages. Keep the instruction separate from untrusted content by
+            # prefixing only the first user turn.
+            if system_text and mapped_role == "user":
+                content = f"{system_text}\n\n{content}"
+                system_text = ""
+            messages.append({"role": mapped_role, "content": content})
+        if system_text:
+            # Preserve instructions even for unusual conversations without a
+            # user turn, while still avoiding a Groq system-role message.
+            messages.insert(0, {"role": "user", "content": system_text})
         params: dict[str, Any] = {"model": model, "messages": messages}
         if config is not None:
             if getattr(config, "temperature", None) is not None:
@@ -283,6 +295,8 @@ def _friendly_model_error(
         return f"Access denied for model '{model}'. Check the key's model permissions."
     if status == 404 or "not_found" in str(exc).lower():
         return f"Configured model '{model}' was not found. Check GEMMA_MODEL configuration.{tried_note}"
+    if status == 400:
+        return f"The provider rejected the request for model '{model}' (HTTP 400). Check the model's supported request options.{tried_note}"
     return f"Request to model '{model}' failed. Check provider settings and try again.{tried_note}"
 
 

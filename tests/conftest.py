@@ -12,6 +12,12 @@ import github_utils
 
 
 @pytest.fixture(autouse=True)
+def _isolate_external_configuration(monkeypatch):
+    """Keep local .env provider settings from changing default-provider tests."""
+    monkeypatch.setenv("LLM_PROVIDER", "google")
+
+
+@pytest.fixture(autouse=True)
 def _clear_github_cache():
     """Keep GitHub response/ETag cache isolated across unit tests."""
     github_utils.clear_response_cache()
