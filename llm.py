@@ -18,12 +18,14 @@ from typing import Any, Callable
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+from groq import Groq
 
 import github_utils
 
 load_dotenv()
 
 DEFAULT_GEMMA_MODEL = "gemma-2-9b-it"
+DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
 MAX_TRANSIENT_RETRIES = 2
 logger = logging.getLogger(__name__)
 MAX_README_CHARS = 3500
@@ -59,6 +61,78 @@ def get_configured_model(custom_model: str | None = None) -> str:
         or DEFAULT_GEMMA_MODEL
     )
     return model
+
+
+def get_provider(provider: str | None = None) -> str:
+    selected = (provider or github_utils.read_secret_or_env("LLM_PROVIDER", "google")).strip().lower()
+    if selected in {"google", "google-genai", "gemini", "gemma"}:
+        return "google"
+    if selected == "groq":
+        return "groq"
+    raise ValueError("Unsupported LLM_PROVIDER. Choose 'google' or 'groq'.")
+
+
+def get_provider_api_key(provider: str, custom_key: str | None = None) -> str:
+    if custom_key and custom_key.strip():
+        return custom_key.strip()
+    if get_provider(provider) == "groq":
+        key = github_utils.read_secret_or_env("GROQ_API_KEY")
+        if not key:
+            raise ValueError("Groq API key is not configured. Set GROQ_API_KEY in your environment or Streamlit secrets.")
+        return key
+    return get_api_key()
+
+
+def get_provider_model(provider: str, custom_model: str | None = None) -> str:
+    if custom_model and custom_model.strip():
+        return custom_model.strip()
+    if get_provider(provider) == "groq":
+        return github_utils.read_secret_or_env("GROQ_MODEL", DEFAULT_GROQ_MODEL)
+    return get_configured_model()
+
+
+class _GroqModels:
+    """Expose official Groq chat completions through the existing agent interface."""
+    def __init__(self, client: Groq):
+        self.client = client
+
+    @staticmethod
+    def _text(value: Any) -> str:
+        if isinstance(value, str):
+            return value
+        return "".join(getattr(part, "text", "") or "" for part in getattr(value, "parts", []))
+
+    def generate_content(self, *, model: str, contents: Any, config: Any = None, **kwargs: Any) -> Any:
+        messages = []
+        system = getattr(config, "system_instruction", None)
+        if system:
+            messages.append({"role": "system", "content": self._text(system)})
+        for item in contents if isinstance(contents, (list, tuple)) else [contents]:
+            role = getattr(item, "role", "user")
+            messages.append({"role": "assistant" if role == "model" else role, "content": self._text(item)})
+        params: dict[str, Any] = {"model": model, "messages": messages}
+        if config is not None:
+            if getattr(config, "temperature", None) is not None:
+                params["temperature"] = config.temperature
+            if getattr(config, "response_mime_type", None) == "application/json":
+                params["response_format"] = {"type": "json_object"}
+        completion = self.client.chat.completions.create(**params, **kwargs)
+        return type("LLMResponse", (), {"text": completion.choices[0].message.content or ""})()
+
+
+class _GroqClient:
+    def __init__(self, api_key: str):
+        self._client = Groq(api_key=api_key, timeout=30.0, max_retries=0)
+        self.models = _GroqModels(self._client)
+
+
+def get_llm_client(provider: str, api_key: str | None = None) -> Any:
+    selected = get_provider(provider)
+    key = get_provider_api_key(selected, api_key)
+    try:
+        return _GroqClient(key) if selected == "groq" else genai.Client(api_key=key)
+    except Exception as exc:
+        raise RuntimeError(f"Failed to initialize {selected} client.") from exc
 
 
 def _is_disallowed_cross_provider_model(model_name: str) -> bool:
@@ -442,13 +516,15 @@ def generate_contribution_guide(
     model_name: str | None = None,
     verify_model: bool = False,
     fallback_model: str | None = None,
+    provider: str | None = None,
 ) -> dict[str, Any]:
     """Generate a validated contribution guide using the configured Gemma model and GenAI SDK.
 
     Safely manages credentials, API errors, model verification, and schema validation.
     """
-    client = get_gemma_client(api_key)
-    target_model = get_configured_model(model_name)
+    selected_provider = get_provider(provider)
+    client = get_gemma_client(api_key) if selected_provider == "google" else get_llm_client(selected_provider, api_key)
+    target_model = get_provider_model(selected_provider, model_name)
 
     if verify_model:
         is_avail, msg = verify_model_availability(client, target_model)
@@ -457,11 +533,8 @@ def generate_contribution_guide(
 
     prompt = build_guide_prompt(issue_data, readme_text, candidate_files)
 
-    config = types.GenerateContentConfig(
-        system_instruction=SYSTEM_INSTRUCTION,
-        temperature=0.2,
-        response_mime_type="application/json",
-    )
+    config = types.GenerateContentConfig(system_instruction=SYSTEM_INSTRUCTION, temperature=0.2,
+        response_mime_type="application/json")
 
     try:
         response, selected_model = generate_content_with_fallback(

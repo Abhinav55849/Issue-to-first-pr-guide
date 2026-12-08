@@ -28,7 +28,7 @@ from google.genai import types
 
 import demo_fixture
 import github_utils
-from llm import extract_json_str, generate_content_with_fallback, get_configured_model, get_gemma_client
+from llm import extract_json_str, generate_content_with_fallback, get_provider, get_provider_model, get_llm_client, get_gemma_client
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -1356,6 +1356,7 @@ def run_agent(
     demo_mode: bool = False,
     fallback_model: str | None = None,
     resume_state: AgentState | None = None,
+    provider: str | None = None,
 ) -> AgentState:
     """Execute the full agent loop and return the final :class:`AgentState`.
 
@@ -1425,14 +1426,15 @@ def run_agent(
     system_prompt = build_agent_system_prompt(registry)
 
     try:
-        client = get_gemma_client(api_key)
+        selected_provider = get_provider(provider)
+        client = get_gemma_client(api_key) if selected_provider == "google" else get_llm_client(selected_provider, api_key)
     except Exception as exc:
         state.errors.append(redact_sensitive_data(str(exc)))
         state.terminated = True
         state.termination_reason = "Failed to initialise GenAI client."
         return state
 
-    target_model = get_configured_model(model_name)
+    target_model = get_provider_model(selected_provider, model_name)
 
     # Seed the conversation with the initial user message.
     initial_user_msg = (

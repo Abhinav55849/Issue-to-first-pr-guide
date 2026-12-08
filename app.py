@@ -528,11 +528,12 @@ def render_header(api_key_configured: bool) -> None:
 
 def render_settings_drawer() -> tuple[str | None, str, str | None]:
     """Provide a collapsed configuration drawer without exposing configured secrets."""
-    env_key = (
+    provider = llm.get_provider()
+    env_key = (github_utils.read_secret_or_env("GROQ_API_KEY") if provider == "groq" else (
         github_utils.read_secret_or_env("GEMMA_API_KEY")
         or github_utils.read_secret_or_env("GEMINI_API_KEY")
-    )
-    env_model = github_utils.read_secret_or_env("GEMMA_MODEL", llm.DEFAULT_GEMMA_MODEL)
+    ))
+    env_model = llm.get_provider_model(provider)
     env_fallback = github_utils.read_secret_or_env("GEMMA_FALLBACK_MODEL")
     env_token = github_utils.read_secret_or_env("GITHUB_TOKEN")
 
@@ -540,7 +541,7 @@ def render_settings_drawer() -> tuple[str | None, str, str | None]:
         col1, col2 = st.columns([1, 1])
         with col1:
             if env_key:
-                st.caption("✅ Gemma API key configured via environment or Streamlit secrets.")
+                st.caption(f"✅ {provider.title()} API key configured via environment or Streamlit secrets.")
             gemma_key_input = st.text_input(
                 "Gemma API Key (Override)" if env_key else "Gemma API Key",
                 value="",
@@ -551,8 +552,8 @@ def render_settings_drawer() -> tuple[str | None, str, str | None]:
             model_input = st.text_input(
                 "Gemma Model Identifier",
                 value=env_model,
-                placeholder="gemma-2-9b-it",
-                help="Configurable model identifier (e.g., gemma-2-9b-it, gemma-4-26b-a4b-it).",
+                placeholder=llm.DEFAULT_GROQ_MODEL if provider == "groq" else llm.DEFAULT_GEMMA_MODEL,
+                help="Model identifier from GROQ_MODEL or GEMMA_MODEL for the selected provider.",
             )
             fallback_input = st.text_input(
                 "Fallback Gemma Model (Optional)",
@@ -690,10 +691,10 @@ def render_guide_sections(
         if getattr(agent_state, "fallback_used", False):
             st.info(
                 f"ℹ️ **Model Fallback Active**: {_ui_text(agent_state.fallback_reason)} "
-                f"(Provider: Google GenAI · Model: `{_ui_text(agent_state.model_used)}`)"
+                f"(Provider: {llm.get_provider().title()} · Model: `{_ui_text(agent_state.model_used)}`)"
             )
         else:
-            st.caption(f"Provider: Google GenAI · Active Model: `{_ui_text(agent_state.model_used)}`")
+            st.caption(f"Provider: {llm.get_provider().title()} · Active Model: `{_ui_text(agent_state.model_used)}`")
 
     # Pre-checks & warnings banner
     warnings = guide.get("warnings") or (agent_state.warnings if agent_state else []) or []
@@ -1058,6 +1059,7 @@ def _execute_agent_workflow(
                 demo_mode=is_demo,
                 fallback_model=fallback_model,
                 resume_state=resume_state,
+                provider=llm.get_provider(),
             )
 
             if agent_state.errors and not agent_state.final_report:
@@ -1135,10 +1137,11 @@ def main() -> None:
     # left behind by an interrupted execution.
     st.session_state.analysis_in_progress = False
 
-    configured_env_key = (
+    selected_provider = llm.get_provider()
+    configured_env_key = (github_utils.read_secret_or_env("GROQ_API_KEY") if selected_provider == "groq" else (
         github_utils.read_secret_or_env("GEMMA_API_KEY")
         or github_utils.read_secret_or_env("GEMINI_API_KEY")
-    )
+    ))
     api_key_override, target_model, github_token_override = render_settings_drawer()
 
     active_api_key = api_key_override or configured_env_key
@@ -1234,7 +1237,7 @@ def main() -> None:
         st.error(st.session_state.last_error)
         used = getattr(st.session_state.agent_state, "model_used", "") if st.session_state.agent_state else ""
         fb_note = f" · Fallback: {fallback_model}" if fallback_model else ""
-        st.caption(f"Provider: Google GenAI · Model: {used or target_model}{fb_note}")
+        st.caption(f"Provider: {llm.get_provider().title()} · Model: {used or target_model}{fb_note}")
         rem = st.session_state.retry_budget_remaining
         if rem > 0:
             retry_clicked = st.button(
@@ -1280,8 +1283,8 @@ def main() -> None:
 
             if not active_api_key:
                 st.error(
-                    "Gemma API credentials are not configured. "
-                    "Please configure GEMMA_API_KEY in your .env file, Streamlit secrets, or expand "
+                    f"{selected_provider.title()} API credentials are not configured. "
+                    f"Please configure {'GROQ_API_KEY' if selected_provider == 'groq' else 'GEMMA_API_KEY'} in your .env file, Streamlit secrets, or expand "
                     "'Provider & API Configuration' above, or click '⚡ Offline Demo'."
                 )
                 return

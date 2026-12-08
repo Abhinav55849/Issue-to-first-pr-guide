@@ -362,3 +362,41 @@ def test_all_configured_models_fail_reports_tried_models(monkeypatch):
 
     with pytest.raises(RuntimeError, match="Tried models: gemma-4-26b-a4b-it, gemma-2-9b-it"):
         generate_content_with_fallback(client, "gemma-4-26b-a4b-it", contents="x")
+
+
+def test_groq_response_adapter_maps_json_and_messages(monkeypatch):
+    import llm
+
+    create = MagicMock(return_value=MagicMock(choices=[MagicMock(message=MagicMock(content='{"action":"summarize_results"}'))]))
+    groq_client = MagicMock()
+    groq_client.chat.completions.create = create
+    adapter = llm._GroqModels(groq_client)
+    config = MagicMock(system_instruction="system", temperature=0.15, response_mime_type="application/json")
+    response = adapter.generate_content(model="llama-3.3-70b-versatile", contents=[MagicMock(role="user", parts=[MagicMock(text="go")])], config=config)
+    assert response.text == '{"action":"summarize_results"}'
+    assert create.call_args.kwargs["messages"] == [{"role": "system", "content": "system"}, {"role": "user", "content": "go"}]
+    assert create.call_args.kwargs["response_format"] == {"type": "json_object"}
+
+
+@pytest.mark.parametrize("status, message, expected", [(429, "rate limit", "rate limit or quota"), (503, "server error", "temporarily unavailable"), (401, "invalid api key", "authentication failed")])
+def test_groq_errors_are_retried_or_reported_safely(monkeypatch, status, message, expected):
+    import llm
+    monkeypatch.delenv("GEMMA_FALLBACK_MODEL", raising=False)
+    monkeypatch.setattr(llm.time, "sleep", lambda _delay: None)
+    client = MagicMock()
+    error = Exception(message)
+    error.status_code = status
+    client.models.generate_content.side_effect = error
+    with pytest.raises(RuntimeError, match=expected):
+        generate_content_with_fallback(client, "llama-3.3-70b-versatile", contents="x")
+    assert client.models.generate_content.call_count == (1 if status == 401 else llm.MAX_TRANSIENT_RETRIES + 1)
+
+
+def test_provider_configuration_for_groq(monkeypatch):
+    import llm
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+    monkeypatch.setenv("GROQ_API_KEY", "mock-groq-key")
+    monkeypatch.delenv("GROQ_MODEL", raising=False)
+    assert llm.get_provider() == "groq"
+    assert llm.get_provider_api_key("groq") == "mock-groq-key"
+    assert llm.get_provider_model("groq") == "llama-3.3-70b-versatile"
