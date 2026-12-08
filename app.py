@@ -114,9 +114,9 @@ header[data-testid="stHeader"] {
 }
 
 .block-container {
-    max-width: 860px !important;
-    padding-top: 2rem !important;
-    padding-bottom: 3rem !important;
+    max-width: 980px !important;
+    padding-top: 2.5rem !important;
+    padding-bottom: 4rem !important;
 }
 
 @media (max-width: 640px) {
@@ -163,8 +163,8 @@ header[data-testid="stHeader"] {
     align-items: center;
     justify-content: space-between;
     border-bottom: 1px solid var(--gh-border);
-    padding-bottom: 0.85rem;
-    margin-bottom: 1.5rem;
+    padding: 0.2rem 0 1rem;
+    margin-bottom: 2.25rem;
 }
 
 .gh-header-left {
@@ -224,9 +224,49 @@ header[data-testid="stHeader"] {
 .gh-card {
     background-color: var(--gh-surface);
     border: 1px solid var(--gh-border);
-    border-radius: 6px;
-    padding: 1.25rem;
+    border-radius: 12px;
+    padding: 1.35rem;
     margin-bottom: 1.25rem;
+}
+
+/* Refined controls and result surfaces */
+div[data-baseweb="input"] {
+    min-height: 3rem;
+    border-radius: 9px !important;
+    background: #0D1117 !important;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+div[data-baseweb="input"]:focus-within {
+    border-color: var(--gh-blue) !important;
+    box-shadow: 0 0 0 3px rgba(88, 166, 255, 0.16);
+}
+div.stButton > button, div[data-testid="stDownloadButton"] > button {
+    min-height: 2.8rem;
+    border-radius: 9px !important;
+    transition: transform 0.15s ease, background-color 0.15s ease;
+}
+div.stButton > button:hover { transform: translateY(-1px); }
+[data-testid="stExpander"] {
+    border: 1px solid var(--gh-border) !important;
+    border-radius: 10px !important;
+    background: rgba(22, 27, 34, 0.72);
+}
+[data-testid="stAlert"] { border-radius: 10px; }
+.gh-hero {
+    position: relative;
+    overflow: hidden;
+    padding: 2rem 2rem 1.7rem;
+    margin: 0 0 1.25rem;
+    border: 1px solid rgba(88, 166, 255, 0.25);
+    border-radius: 16px;
+    background: radial-gradient(ellipse at 90% 0%, rgba(56, 139, 253, 0.18), transparent 48%),
+                linear-gradient(145deg, #161B22 0%, #111820 100%);
+}
+.gh-hero h2 { font-size: clamp(1.65rem, 4vw, 2.35rem); letter-spacing: -0.04em; margin: 0 0 0.65rem; }
+.gh-hero p { max-width: 680px; color: var(--gh-text-secondary); font-size: 1rem; line-height: 1.65; margin: 0; }
+@media (max-width: 640px) {
+    .gh-hero { padding: 1.35rem; border-radius: 12px; }
+    .gh-header { margin-bottom: 1.25rem; }
 }
 
 /* Issue Metadata Header */
@@ -498,7 +538,7 @@ def init_session_state() -> None:
     if "retry_issue_url" not in st.session_state:
         st.session_state.retry_issue_url = ""
     if "fallback_model_input" not in st.session_state:
-        st.session_state.fallback_model_input = github_utils.read_secret_or_env("GEMMA_FALLBACK_MODEL")
+        st.session_state.fallback_model_input = ""
 
 
 def render_header(api_key_configured: bool) -> None:
@@ -542,26 +582,31 @@ def render_settings_drawer() -> tuple[str | None, str, str | None]:
         with col1:
             if env_key:
                 st.caption(f"✅ {provider.title()} API key configured via environment or Streamlit secrets.")
-            gemma_key_input = st.text_input(
-                "Gemma API Key (Override)" if env_key else "Gemma API Key",
+            provider_name = "Groq" if provider == "groq" else "Gemini / Gemma"
+            provider_key_name = "GROQ_API_KEY" if provider == "groq" else "GEMMA_API_KEY"
+            api_key_input = st.text_input(
+                f"{provider_name} API Key (Override)" if env_key else f"{provider_name} API Key",
                 value="",
                 type="password",
                 placeholder="Configured via secrets/env" if env_key else "AIzaSy...",
-                help="Reads GEMMA_API_KEY from st.secrets or environment variables; optional session override.",
+                help=f"Reads {provider_key_name} from st.secrets or environment variables; optional session override.",
             )
             model_input = st.text_input(
-                "Gemma Model Identifier",
+                f"{provider_name} Model Identifier",
                 value=env_model,
                 placeholder=llm.DEFAULT_GROQ_MODEL if provider == "groq" else llm.DEFAULT_GEMMA_MODEL,
                 help="Model identifier from GROQ_MODEL or GEMMA_MODEL for the selected provider.",
             )
-            fallback_input = st.text_input(
-                "Fallback Gemma Model (Optional)",
-                value=st.session_state.get("fallback_model_input", env_fallback),
-                placeholder="gemma-2-9b-it",
-                help="Optional same-provider fallback model used only if primary retries are exhausted.",
-            )
-            st.session_state.fallback_model_input = (fallback_input or "").strip()
+            if provider == "google":
+                fallback_input = st.text_input(
+                    "Fallback Google Model (Optional)",
+                    value=st.session_state.get("fallback_model_input") or env_fallback,
+                    placeholder=llm.DEFAULT_GEMMA_MODEL,
+                    help="Optional Google model used if the primary model remains unavailable after retries.",
+                )
+                st.session_state.fallback_model_input = (fallback_input or "").strip()
+            else:
+                st.session_state.fallback_model_input = ""
         with col2:
             if env_token:
                 st.caption("✅ GitHub token configured via environment or Streamlit secrets.")
@@ -578,8 +623,8 @@ def render_settings_drawer() -> tuple[str | None, str, str | None]:
             )
 
     return (
-        gemma_key_input.strip() if gemma_key_input else None,
-        model_input.strip() if model_input else llm.DEFAULT_GEMMA_MODEL,
+        api_key_input.strip() if api_key_input else None,
+        model_input.strip() if model_input else (llm.DEFAULT_GROQ_MODEL if provider == "groq" else llm.DEFAULT_GEMMA_MODEL),
         github_token_input.strip() if github_token_input else None,
     )
 
@@ -1182,13 +1227,13 @@ def main() -> None:
     # Main input interface (Issue Input)
     st.markdown(
         """
-        <div style="margin-bottom: 1.5rem; text-align: left;">
-            <h2 style="font-size: 1.75rem; font-weight: 600; margin-bottom: 0.35rem; color: #E6EDF3;">
+        <div class="gh-hero">
+            <h2 style="font-weight: 700; color: #E6EDF3;">
                 Find your path to a first PR.
             </h2>
-            <p style="color: #9198A1; font-size: 0.95rem; line-height: 1.5; margin: 0;">
-                Paste any public GitHub issue URL. The agent explores the repository, verifies files,
-                proposes diffs, and produces an actionable contribution report. Or try the offline demo without an API key.
+            <p>
+                Turn a public GitHub issue into a clear contribution plan. Explore the codebase, review verified files,
+                and get practical next steps. Start with the offline demo—no API key required.
             </p>
         </div>
         """,

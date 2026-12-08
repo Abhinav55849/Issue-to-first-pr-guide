@@ -163,7 +163,7 @@ def get_fallback_model(
 
 
 def _status_code(exc: Exception) -> int | None:
-    for candidate in (getattr(exc, "status_code", None), getattr(exc, "code", None),
+    for candidate in (getattr(exc, "status_code", None), getattr(exc, "status", None), getattr(exc, "code", None),
                       getattr(getattr(exc, "response", None), "status_code", None)):
         try:
             if candidate is not None:
@@ -181,13 +181,13 @@ def _retry_after(exc: Exception) -> float | None:
     if value is None:
         return None
     try:
-        return max(0.0, min(float(value), 30.0))
+        return max(0.0, min(float(value), 300.0))
     except (TypeError, ValueError):
         try:
             target = parsedate_to_datetime(str(value))
             if target.tzinfo is None:
                 target = target.replace(tzinfo=timezone.utc)
-            return max(0.0, min((target - datetime.now(timezone.utc)).total_seconds(), 30.0))
+            return max(0.0, min((target - datetime.now(timezone.utc)).total_seconds(), 300.0))
         except (TypeError, ValueError, OverflowError):
             return None
 
@@ -197,7 +197,9 @@ def _transient_kind(exc: Exception) -> str | None:
     message = str(exc).lower()
     if status in (401, 403) or any(token in message for token in ("unauthenticated", "invalid api key", "api_key_invalid")):
         return None
-    if status == 429 or "resource_exhausted" in message or "rate limit" in message or "quota" in message:
+    if status == 429 or any(token in message for token in (
+        "resource_exhausted", "rate limit", "rate_limit", "too many requests", "quota exceeded",
+    )):
         return "rate_limit"
     if status == 503 or "503" in message or "unavailable" in message or "high demand" in message or "overloaded" in message:
         return "unavailable"
@@ -243,7 +245,7 @@ def generate_content_with_fallback(
                     logger.warning("Temporary LLM %s failure for %s; retry %d/%d in %.1fs", kind, model, attempt + 1, MAX_TRANSIENT_RETRIES, delay)
                     if on_status:
                         on_status(
-                            f"Temporary {kind} from '{model}'; retrying in {delay:.1f}s "
+                            f"Temporary {'rate limit' if kind == 'rate_limit' else kind} from '{model}'; retrying in {delay:.0f}s "
                             f"({attempt + 1}/{MAX_TRANSIENT_RETRIES})..."
                         )
                     time.sleep(delay)
@@ -265,7 +267,9 @@ def _friendly_model_error(
     if exhausted and tried_models and len(tried_models) > 1:
         tried_note = f" Tried models: {', '.join(tried_models)}."
     if kind == "rate_limit":
-        return f"Model '{model}' rate limit or quota exceeded. Wait a little and retry.{tried_note}"
+        cooldown = _retry_after(exc)
+        wait_note = f" The provider asked for about {cooldown:.0f} seconds before another request." if cooldown else " Wait about a minute before trying again."
+        return f"Model '{model}' rate limit or quota exceeded. Automatic retries are finished.{wait_note} Check your provider usage or quota if this keeps happening.{tried_note}"
     if kind == "unavailable":
         return f"Model '{model}' is temporarily unavailable due to high demand after bounded retries. Please try again later.{tried_note}"
     if kind == "timeout":
