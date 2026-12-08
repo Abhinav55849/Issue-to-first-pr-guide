@@ -1,0 +1,175 @@
+{
+  "description": "Sanitized deterministic evaluation fixtures for 5 documented public GitHub issues.",
+  "cases": [
+    {
+      "id": "flask-4989",
+      "issue_url": "https://github.com/pallets/flask/issues/4989",
+      "owner": "pallets",
+      "repo": "flask",
+      "issue_number": 4989,
+      "pinned_revision_note": "Sanitized representative snapshot for pallets/flask#4989",
+      "repo_files": [
+        "README.md",
+        "CONTRIBUTING.md",
+        "src/flask/config.py",
+        "tests/test_config.py"
+      ],
+      "expected_json_output": {
+        "action": "summarize_results",
+        "args": {
+          "report": {
+            "summary": "Add text/binary mode support to Config.from_file() for TOML loaders.",
+            "difficulty": "easy",
+            "likely_files": [
+              {"path": "src/flask/config.py", "reason": "Contains Config.from_file"},
+              {"path": "tests/test_config.py", "reason": "Configuration tests"}
+            ],
+            "steps": ["Inspect src/flask/config.py", "Add text parameter", "Add test in tests/test_config.py"],
+            "pr_title": "feat(config): support binary mode in Config.from_file()",
+            "pr_description": "Adds text: bool = True to Config.from_file()."
+          }
+        }
+      },
+      "file_snapshots": {
+        "src/flask/config.py": "class Config(dict):\n    def from_file(self, filename, load, silent=False):\n        with open(filename) as f:\n            obj = load(f)\n        return self.from_mapping(obj)\n"
+      },
+      "proposed_diff": "diff --git a/src/flask/config.py b/src/flask/config.py\n--- a/src/flask/config.py\n+++ b/src/flask/config.py\n@@ -1,5 +1,5 @@\n class Config(dict):\n-    def from_file(self, filename, load, silent=False):\n-        with open(filename) as f:\n+    def from_file(self, filename, load, silent=False, text=True):\n+        with open(filename, \"r\" if text else \"rb\") as f:\n             obj = load(f)\n         return self.from_mapping(obj)\n"
+    },
+    {
+      "id": "requests-6000",
+      "issue_url": "https://github.com/psf/requests/issues/6000",
+      "owner": "psf",
+      "repo": "requests",
+      "issue_number": 6000,
+      "pinned_revision_note": "Sanitized representative snapshot for psf/requests#6000",
+      "repo_files": [
+        "README.md",
+        "src/requests/utils.py",
+        "src/requests/adapters.py",
+        "tests/test_utils.py"
+      ],
+      "expected_json_output": {
+        "action": "summarize_results",
+        "args": {
+          "report": {
+            "summary": "Normalize proxy environment variable parsing when schemes differ.",
+            "difficulty": "medium",
+            "likely_files": [
+              {"path": "src/requests/utils.py", "reason": "Proxy URL helpers"},
+              {"path": "tests/test_utils.py", "reason": "Proxy parsing tests"}
+            ],
+            "steps": ["Inspect get_environ_proxies", "Handle edge case", "Run pytest tests/test_utils.py"],
+            "pr_title": "fix(utils): handle proxy scheme fallback safely",
+            "pr_description": "Fixes proxy scheme handling."
+          }
+        }
+      },
+      "file_snapshots": {
+        "src/requests/utils.py": "def should_bypass_proxies(url, no_proxy):\n    if not url:\n        return False\n    return False\n"
+      },
+      "proposed_diff": "diff --git a/src/requests/utils.py b/src/requests/utils.py\n--- a/src/requests/utils.py\n+++ b/src/requests/utils.py\n@@ -1,4 +1,4 @@\n def should_bypass_proxies(url, no_proxy):\n     if not url:\n-        return False\n+        return True\n     return False\n"
+    },
+    {
+      "id": "fastapi-10150",
+      "issue_url": "https://github.com/tiangolo/fastapi/issues/10150",
+      "owner": "tiangolo",
+      "repo": "fastapi",
+      "issue_number": 10150,
+      "pinned_revision_note": "Sanitized representative snapshot for tiangolo/fastapi#10150",
+      "repo_files": [
+        "README.md",
+        "fastapi/openapi/utils.py",
+        "fastapi/routing.py",
+        "tests/test_openapi_examples.py"
+      ],
+      "expected_json_output": {
+        "action": "summarize_results",
+        "args": {
+          "report": {
+            "summary": "Preserve OpenAPI example metadata on parameter schemas.",
+            "difficulty": "medium",
+            "likely_files": [
+              {"path": "fastapi/openapi/utils.py", "reason": "OpenAPI schema assembly"},
+              {"path": "tests/test_openapi_examples.py", "reason": "OpenAPI example tests"}
+            ],
+            "steps": ["Inspect get_openapi", "Preserve examples key", "Add test"],
+            "pr_title": "fix(openapi): preserve parameter schema examples",
+            "pr_description": "Preserves OpenAPI parameter examples."
+          }
+        }
+      },
+      "file_snapshots": {
+        "fastapi/openapi/utils.py": "def build_schema(name, example=None):\n    schema = {\"title\": name}\n    return schema\n"
+      },
+      "proposed_diff": "diff --git a/fastapi/openapi/utils.py b/fastapi/openapi/utils.py\n--- a/fastapi/openapi/utils.py\n+++ b/fastapi/openapi/utils.py\n@@ -1,3 +1,5 @@\n def build_schema(name, example=None):\n     schema = {\"title\": name}\n+    if example is not None:\n+        schema[\"example\"] = example\n     return schema\n"
+    },
+    {
+      "id": "pytest-11200",
+      "issue_url": "https://github.com/pytest-dev/pytest/issues/11200",
+      "owner": "pytest-dev",
+      "repo": "pytest",
+      "issue_number": 11200,
+      "pinned_revision_note": "Sanitized representative snapshot for pytest-dev/pytest#11200",
+      "repo_files": [
+        "README.rst",
+        "CONTRIBUTING.rst",
+        "src/_pytest/tmpdir.py",
+        "testing/test_tmpdir.py"
+      ],
+      "expected_json_output": {
+        "action": "summarize_results",
+        "args": {
+          "report": {
+            "summary": "Sanitize special characters in tmp_path directory names.",
+            "difficulty": "easy",
+            "likely_files": [
+              {"path": "src/_pytest/tmpdir.py", "reason": "Temporary directory sanitization"},
+              {"path": "testing/test_tmpdir.py", "reason": "tmpdir tests"}
+            ],
+            "steps": ["Inspect _mk_tmp", "Update illegal chars regex", "Add test case"],
+            "pr_title": "fix(tmpdir): sanitize additional characters in tmp_path",
+            "pr_description": "Sanitizes unsafe directory name characters."
+          }
+        }
+      },
+      "file_snapshots": {
+        "src/_pytest/tmpdir.py": "def sanitize_name(name):\n    return name.replace(\"/\", \"_\")\n"
+      },
+      "proposed_diff": "diff --git a/src/_pytest/tmpdir.py b/src/_pytest/tmpdir.py\n--- a/src/_pytest/tmpdir.py\n+++ b/src/_pytest/tmpdir.py\n@@ -1,2 +1,2 @@\n def sanitize_name(name):\n-    return name.replace(\"/\", \"_\")\n+    return name.replace(\"/\", \"_\").replace(\"\\\\\", \"_\")\n"
+    },
+    {
+      "id": "click-2558",
+      "issue_url": "https://github.com/pallets/click/issues/2558",
+      "owner": "pallets",
+      "repo": "click",
+      "issue_number": 2558,
+      "pinned_revision_note": "Sanitized representative snapshot for pallets/click#2558",
+      "repo_files": [
+        "README.md",
+        "src/click/core.py",
+        "src/click/formatting.py",
+        "tests/test_formatting.py"
+      ],
+      "expected_json_output": {
+        "action": "summarize_results",
+        "args": {
+          "report": {
+            "summary": "Wrap long option help text consistently in HelpFormatter.",
+            "difficulty": "easy",
+            "likely_files": [
+              {"path": "src/click/formatting.py", "reason": "HelpFormatter wrapping logic"},
+              {"path": "tests/test_formatting.py", "reason": "Help formatting tests"}
+            ],
+            "steps": ["Inspect write_dl", "Adjust width calculation", "Run pytest tests/test_formatting.py"],
+            "pr_title": "fix(formatting): preserve wrapping in HelpFormatter",
+            "pr_description": "Fixes option help wrapping width."
+          }
+        }
+      },
+      "file_snapshots": {
+        "src/click/formatting.py": "def wrap_width(width):\n    return max(width, 20)\n"
+      },
+      "proposed_diff": "diff --git a/src/click/formatting.py b/src/click/formatting.py\n--- a/src/click/formatting.py\n+++ b/src/click/formatting.py\n@@ -1,2 +1,2 @@\n def wrap_width(width):\n-    return max(width, 20)\n+    return max(width, 40)\n"
+    }
+  ]
+}

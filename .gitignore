@@ -18,7 +18,17 @@ venv.bak/
 # Testing & Coverage
 .pytest_cache/
 .coverage
+coverage.xml
 htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Temporary clones, patches, and generated local reports
+tmp/
+*.patch
+pr_guide_*/
+reports/
+contribution-report-*.md
 
 # Streamlit
 .streamlit/secrets.toml

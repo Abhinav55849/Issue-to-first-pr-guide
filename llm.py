@@ -7,50 +7,163 @@ robust response parsing, and comprehensive error handling.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
+import time
+from email.utils import parsedate_to_datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
+import github_utils
+
 load_dotenv()
 
 DEFAULT_GEMMA_MODEL = "gemma-2-9b-it"
+MAX_TRANSIENT_RETRIES = 2
+logger = logging.getLogger(__name__)
 MAX_README_CHARS = 3500
 MAX_CANDIDATE_FILES_IN_PROMPT = 120
 
 
 def get_api_key(custom_key: str | None = None) -> str:
-    """Retrieve the configured Gemma API key from arguments or environment variables.
+    """Retrieve the configured Gemma API key from arguments, env vars, or st.secrets.
 
     Supports GEMMA_API_KEY primarily, with GEMINI_API_KEY as an alternative.
     Raises ValueError with actionable instructions if missing.
     """
     api_key = (
-        custom_key
-        or os.getenv("GEMMA_API_KEY", "").strip()
-        or os.getenv("GEMINI_API_KEY", "").strip()
+        (custom_key or "").strip()
+        or github_utils.read_secret_or_env("GEMMA_API_KEY")
+        or github_utils.read_secret_or_env("GEMINI_API_KEY")
     )
 
     if not api_key:
         raise ValueError(
             "Gemma API key is not configured. Please set the GEMMA_API_KEY "
-            "environment variable in your .env file or enter it in the application settings."
+            "environment variable in your .env file, Streamlit secrets, or enter it in the application settings."
         )
 
     return api_key
 
 
 def get_configured_model(custom_model: str | None = None) -> str:
-    """Return the configured Gemma model name from arguments, environment, or default."""
+    """Return the configured Gemma model name from arguments, environment, st.secrets, or default."""
     model = (
-        custom_model
-        or os.getenv("GEMMA_MODEL", "").strip()
+        (custom_model or "").strip()
+        or github_utils.read_secret_or_env("GEMMA_MODEL")
         or DEFAULT_GEMMA_MODEL
     )
     return model
+
+
+def get_fallback_model() -> str:
+    """Return an explicitly configured, same-provider fallback model, if any."""
+    fallback = github_utils.read_secret_or_env("GEMMA_FALLBACK_MODEL").strip()
+    return fallback if fallback and fallback != get_configured_model() else ""
+
+
+def _status_code(exc: Exception) -> int | None:
+    for candidate in (getattr(exc, "status_code", None), getattr(exc, "code", None),
+                      getattr(getattr(exc, "response", None), "status_code", None)):
+        try:
+            if candidate is not None:
+                return int(candidate)
+        except (TypeError, ValueError):
+            pass
+    match = re.search(r"(?<!\d)(401|403|404|408|429|500|502|503|504)(?!\d)", str(exc))
+    return int(match.group(1)) if match else None
+
+
+def _retry_after(exc: Exception) -> float | None:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", {}) or {}
+    value = headers.get("Retry-After") or headers.get("retry-after")
+    if value is None:
+        return None
+    try:
+        return max(0.0, min(float(value), 30.0))
+    except (TypeError, ValueError):
+        try:
+            target = parsedate_to_datetime(str(value))
+            if target.tzinfo is None:
+                target = target.replace(tzinfo=timezone.utc)
+            return max(0.0, min((target - datetime.now(timezone.utc)).total_seconds(), 30.0))
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+
+def _transient_kind(exc: Exception) -> str | None:
+    status = _status_code(exc)
+    message = str(exc).lower()
+    if status in (401, 403) or any(token in message for token in ("unauthenticated", "invalid api key", "api_key_invalid")):
+        return None
+    if status == 429 or "resource_exhausted" in message or "rate limit" in message or "quota" in message:
+        return "rate_limit"
+    if status == 503 or "503" in message or "unavailable" in message:
+        return "unavailable"
+    if status in (408, 504) or "timeout" in message or "deadline exceeded" in message:
+        return "timeout"
+    if status is not None and status >= 500:
+        return "server_error"
+    if any(token in message for token in ("connection reset", "temporarily", "server error")):
+        return "server_error"
+    return None
+
+
+def generate_content_with_fallback(client: Any, model_name: str, **kwargs: Any) -> tuple[Any, str]:
+    """Call the selected model with bounded transient retries and explicit fallback."""
+    models = [model_name]
+    fallback = get_fallback_model()
+    if fallback and fallback != model_name:
+        models.append(fallback)
+    last_exc: Exception | None = None
+    for model in models:
+        for attempt in range(MAX_TRANSIENT_RETRIES + 1):
+            try:
+                response = client.models.generate_content(model=model, **kwargs)
+                return response, model
+            except Exception as exc:
+                last_exc = exc
+                kind = _transient_kind(exc)
+                if kind is None:
+                    logger.warning("LLM request rejected for configured model %s (%s)", model, _status_code(exc) or "non-transient")
+                    raise RuntimeError(_friendly_model_error(exc, model)) from exc
+                if attempt < MAX_TRANSIENT_RETRIES:
+                    delay = _retry_after(exc)
+                    if delay is None:
+                        delay = min(1.0 * (2 ** attempt), 8.0)
+                    logger.warning("Temporary LLM %s failure for %s; retry %d/%d in %.1fs", kind, model, attempt + 1, MAX_TRANSIENT_RETRIES, delay)
+                    time.sleep(delay)
+                    continue
+                logger.warning("LLM %s retries exhausted for configured model %s", kind, model)
+                break
+    assert last_exc is not None
+    raise RuntimeError(_friendly_model_error(last_exc, models[-1], exhausted=True)) from last_exc
+
+
+def _friendly_model_error(exc: Exception, model: str, exhausted: bool = False) -> str:
+    kind = _transient_kind(exc)
+    if kind == "rate_limit":
+        return f"Model '{model}' rate limit or quota exceeded. Wait a little and retry."
+    if kind == "unavailable":
+        return f"Model '{model}' is temporarily unavailable after bounded retries. Please try again later."
+    if kind == "timeout":
+        return f"The request to model '{model}' timed out after bounded retries. Please try again."
+    if kind == "server_error":
+        return f"The provider for model '{model}' is temporarily failing. Please try again later."
+    status = _status_code(exc)
+    if status == 401 or any(t in str(exc).lower() for t in ("unauthenticated", "api_key", "invalid api key")):
+        return "Model provider authentication failed. Check the configured API key."
+    if status == 403 or "permission_denied" in str(exc).lower():
+        return f"Access denied for model '{model}'. Check the key's model permissions."
+    if status == 404 or "not_found" in str(exc).lower():
+        return f"Configured model '{model}' was not found. Check GEMMA_MODEL configuration."
+    return f"Request to model '{model}' failed. Check provider settings and try again."
 
 
 def get_gemma_client(api_key: str | None = None) -> genai.Client:
@@ -140,17 +253,19 @@ def build_guide_prompt(
     candidate_files: list[str],
 ) -> str:
     """Build a secure, structured prompt containing untrusted repository data with boundary isolation."""
-    owner = issue_data.get("owner", "")
-    repo = issue_data.get("repo", "")
+    owner = github_utils.sanitize_untrusted_delimiters(str(issue_data.get("owner", "")))
+    repo = github_utils.sanitize_untrusted_delimiters(str(issue_data.get("repo", "")))
     number = issue_data.get("number", "")
-    title = issue_data.get("title", "")
-    body = issue_data.get("body", "No issue description provided.")
+    title = github_utils.sanitize_untrusted_delimiters(str(issue_data.get("title", "")))
+    body = github_utils.sanitize_untrusted_delimiters(
+        str(issue_data.get("body", "No issue description provided."))
+    )
     state = issue_data.get("state", "open")
     labels = issue_data.get("labels", [])
-    labels_str = ", ".join(labels) if labels else "None"
+    labels_str = github_utils.sanitize_untrusted_delimiters(", ".join(labels)) if labels else "None"
 
     # Truncate README safely
-    truncated_readme = readme_text.strip()
+    truncated_readme = github_utils.sanitize_untrusted_delimiters(readme_text.strip())
     if len(truncated_readme) > MAX_README_CHARS:
         truncated_readme = (
             truncated_readme[:MAX_README_CHARS]
@@ -306,38 +421,14 @@ def generate_contribution_guide(
     )
 
     try:
-        response = client.models.generate_content(
-            model=target_model,
+        response, selected_model = generate_content_with_fallback(
+            client,
+            target_model,
             contents=prompt,
             config=config,
         )
     except Exception as exc:
-        err_str = str(exc)
-        lower_err = err_str.lower()
-
-        # Handle specific API error conditions gracefully without exposing raw secrets
-        if "quota" in lower_err or "429" in lower_err or "resource_exhausted" in lower_err:
-            raise RuntimeError(
-                "Gemma API rate limit or quota exceeded. Please wait a moment or check your Google AI Studio quota."
-            ) from exc
-        if "unauthenticated" in lower_err or "401" in lower_err or "api_key" in lower_err:
-            raise RuntimeError(
-                "Invalid Gemma API key. Please check your GEMMA_API_KEY setting."
-            ) from exc
-        if "permission_denied" in lower_err or "403" in lower_err:
-            raise RuntimeError(
-                f"Access denied for model '{target_model}'. Ensure your API key has permission to use this model."
-            ) from exc
-        if "not_found" in lower_err or "404" in lower_err:
-            raise RuntimeError(
-                f"Configured Gemma model '{target_model}' was not found. Please verify the GEMMA_MODEL setting."
-            ) from exc
-        if "timeout" in lower_err or "deadline" in lower_err:
-            raise RuntimeError(
-                "Request to Gemma AI timed out. Please verify your internet connection and try again."
-            ) from exc
-
-        raise RuntimeError(f"Gemma AI request failed: {err_str}") from exc
+        raise RuntimeError(github_utils.redact_secrets(str(exc))) from exc
 
     if not response or not hasattr(response, "text") or not response.text:
         raise RuntimeError(

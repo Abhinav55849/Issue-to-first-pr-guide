@@ -1,183 +1,182 @@
 # Issue-to-First-PR Guide
 
-A focused developer tool that helps beginner open-source contributors understand real GitHub issues, explore relevant codebase files, and prepare their first Pull Request with confidence.
+A transparent, security-hardened AI agent that helps beginner open-source contributors understand real GitHub issues, inspect repository context, build evidence-labeled implementation plans, validate proposed unified diffs, optionally run approved local tests, and export an honest contribution report.
 
 ![GitHub Theme](https://img.shields.io/badge/UI-GitHub%20Dark%20Theme-161b22?style=flat&logo=github)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-blue?style=flat&logo=python)
 ![Streamlit](https://img.shields.io/badge/Streamlit-1.35%2B-FF4B4B?style=flat&logo=streamlit)
-![Gemma](https://img.shields.io/badge/AI-Gemma%202-purple?style=flat)
-![Tests](https://img.shields.io/badge/Tests-Passing-brightgreen?style=flat)
+![Gemma](https://img.shields.io/badge/AI-Gemma%20%2F%20google--genai-purple?style=flat)
 
 ---
 
-## 💡 Overview
+## Architecture Overview
 
-New open-source contributors often encounter overwhelming barriers: complex codebases, cryptic issue descriptions, and uncertainty about where to start or how to format a pull request.
-
-**Issue-to-First-PR Guide** bridges this gap:
-1. **Fetches real issue context**: Retrieves issue title, description, labels, and state from the GitHub REST API.
-2. **Inspects the codebase**: Fetches the repository's README, default branch, and real git file tree.
-3. **Generates an AI guide**: Prompts a configurable Gemma model (via `google-genai`) with isolated context and strict formatting instructions.
-4. **Verifies suggested files**: Cross-checks model-suggested files against the actual fetched repository tree, discarding hallucinated paths.
-5. **Delivers a structured 4-part plan**:
-   - **01 — Issue Overview**: Problem explained in plain English.
-   - **02 — Files to Investigate**: Verified repository file paths with direct links to GitHub.
-   - **03 — Recommended Steps**: Step-by-step reproduction, coding, and verification instructions.
-   - **04 — Pull Request Draft**: Ready-to-copy PR title and markdown description.
-
-> **Note**: This tool does not automatically write code or open PRs. It acts as a transparent, pedagogical guide for human developers.
-
----
-
-## 🛠️ Technology Stack
-
-* **Python 3.10+**
-* **Streamlit**: Fast, reactive developer UI styled with GitHub's dark palette (`#0D1117`, `#161B22`, `#30363D`, `#3FB950`).
-* **GitHub REST API**: Official GitHub REST API (`requests`) for issues, READMEs, and git trees.
-* **Google Gen AI Python SDK (`google-genai`)**: Official SDK for interacting with Gemma models.
-* **python-dotenv**: Environment configuration.
-* **pytest**: Unit and integration test suite with mocking.
-
----
-
-## 📁 Project Structure
-
+```mermaid
+flowchart TD
+    UI["Streamlit UI (app.py)"] -->|"Issue URL or Offline Demo"| Agent["Agent Loop (agent.py, max 8 iterations)"]
+    Agent -->|"JSON Action Protocol"| Registry["Allowlisted Tool Registry (10 tools)"]
+    Registry -->|"read_only"| GitHub["GitHub REST API + ETag Cache (github_utils.py)"]
+    Registry -->|"needs_approval (local state)"| Plan["Plan & Evidence Verification"]
+    Agent -->|"Proposed Unified Diff"| DiffVal["Patch Validator (diff_validator.py)"]
+    DiffVal -->|"git apply --check (temp clone/snapshot, max 2 fixes)"| DiffRes["Patch Status + Disclaimer"]
+    UI -->|"Explicit User Approval (Local Mode Only)"| LocalVal["Local Test Runner (local_validator.py)"]
+    LocalVal -->|"Pinned temp clone + sanitized env + allowlist"| TestRes["Actual Test Output or NOT RUN"]
+    Plan --> Report["11-Section Report Builder (report_builder.py)"]
+    DiffRes --> Report
+    TestRes --> Report
+    Report --> Download["Downloadable Markdown Report"]
 ```
+
+---
+
+## Agent Workflow & Tool Registry
+
+The agent (`agent.py`) runs a bounded loop (maximum **8 iterations**, at most **2 retries per tool**, and **1 JSON repair prompt** on malformed responses) using a constrained JSON action protocol:
+
+```json
+{"action": "tool_name", "args": {"param": "value"}}
+```
+
+| Tool Name | Permission | Purpose |
+| :--- | :--- | :--- |
+| `get_issue` | `read_only` | Fetch issue title, body, state, labels, assignees, and bounded comments |
+| `get_repo_meta` | `read_only` | Fetch language, stars, license, default branch, archived flag, and `pushed_at` |
+| `get_readme` | `read_only` | Retrieve repository README content (bounded & truncated with warnings) |
+| `get_contributing` | `read_only` | Locate and read `CONTRIBUTING.*` guidance |
+| `get_file_tree` | `read_only` | Fetch recursive blob tree and rank candidate files |
+| `search_files` | `read_only` | Search paths and bounded candidate file contents (`max_candidates=8`) |
+| `fetch_file` | `read_only` | Fetch a verified repository file with traversal blocking and 100 KB size cap |
+| `check_existing_prs` | `read_only` | Check open PRs for references to the target issue |
+| `create_plan` | `needs_approval` | Record plan (`easy`/`medium`/`hard`, evidence reasons, uncertainty note, tree-verified paths) |
+| `summarize_results` | `needs_approval` | Validate and store final contribution guide; never fabricates test passes |
+
+### Evidence Labeling
+* **`VERIFIED`**: Directly confirmed from repository/API responses or inspected file contents.
+* **`AI HYPOTHESIS`**: Model deduction (e.g., inferred file purpose when content was not inspected, or difficulty estimate).
+* **`NOT VERIFIED`**: Missing data, truncated context, or unexecuted runtime checks.
+
+---
+
+## Project Structure
+
+```text
 issue-to-pr-guide/
-├── app.py              # Streamlit interface and application flow
-├── github_utils.py     # GitHub API operations, URL validation, tree verification
-├── llm.py              # Gemma client, prompt engineering, JSON validation
-├── requirements.txt    # Project dependencies
-├── .env.example        # Environment variable template
-├── .gitignore          # Git exclusion rules
-├── README.md           # Documentation and guides
+├── app.py                   # Streamlit UI (8 structured sections, retry budget, downloads)
+├── agent.py                 # Tool registry, JSON action loop, pre-checks, offline demo runner
+├── diff_validator.py        # Unified diff structure validation, git apply --check, 2-attempt repair
+├── local_validator.py       # Explicit-approval local test runner (temp clone, allowlist, cleanup)
+├── report_builder.py        # 11-section downloadable Markdown contribution report
+├── demo_fixture.py          # Sanitized offline fixture for pallets/flask#4989
+├── github_utils.py          # HTTPS URL validation, ETag caching, tree & file utilities
+├── llm.py                   # Google GenAI SDK wrapper & untrusted prompt boundary helpers
+├── eval/
+│   ├── evaluate.py          # Offline deterministic evaluation script (5 pinned issues)
+│   └── fixtures/issues.json # Pinned public issue evaluation fixtures
+├── scripts/
+│   └── smoke_test_gemma.py  # Optional manual live API check (not run in pytest)
 └── tests/
-    ├── conftest.py     # Pytest configuration and path resolution
-    ├── test_github.py  # Unit tests for URL parsing & GitHub API
-    └── test_llm.py     # Unit tests for Gemma integration & validation
+    ├── conftest.py
+    ├── test_agent.py
+    ├── test_app.py
+    ├── test_github.py
+    ├── test_llm.py
+    └── test_security_and_phases.py
 ```
 
 ---
 
-## 🚀 Getting Started
+## Local Setup & Environment Variables
 
-### 1. Prerequisites
-
-* Python 3.10 or higher.
-* A free Google Gen AI API key for Gemma from [Google AI Studio](https://aistudio.google.com/).
-* *(Optional)* A GitHub Personal Access Token (classic or fine-grained) to increase rate limits.
-
-### 2. Installation
-
-Navigate into the project directory and create a virtual environment:
-
+### 1. Install Dependencies
 ```bash
 cd issue-to-pr-guide
-
-# Create virtual environment
 python -m venv venv
-
-# Activate virtual environment
-# On Windows (PowerShell):
+# Windows (PowerShell):
 .\venv\Scripts\Activate.ps1
-# On macOS/Linux:
+# macOS/Linux:
 source venv/bin/activate
 
-# Install dependencies
 pip install -r requirements.txt
 ```
 
-### 3. Configuration
-
-Copy `.env.example` to `.env`:
-
-```bash
-cp .env.example .env
-```
-
-Open `.env` and set your credentials:
+### 2. Configure Credentials
+Secrets are read **only** from `st.secrets` or environment variables (`.env` locally).
 
 ```dotenv
-# Required: Google GenAI API key for Gemma
-GEMMA_API_KEY=your_actual_api_key_here
+# Required for live AI analysis (not required for Offline Demo mode)
+GEMMA_API_KEY=your_gemma_api_key_here
 
-# Optional: Configurable model (defaults to gemma-2-9b-it)
+# Optional: Gemma model identifier (defaults to gemma-2-9b-it)
 GEMMA_MODEL=gemma-2-9b-it
 
-# Optional: GitHub token to increase API limits from 60 to 5,000 req/hr
+# Optional explicit fallback model (same Google GenAI provider; disabled by default)
+# GEMMA_FALLBACK_MODEL=gemma-2-27b-it
+
+# Optional: GitHub Personal Access Token (increases API rate limit from 60 to 5,000 req/hr)
 GITHUB_TOKEN=
 ```
 
-> **Security Note**: Never commit your `.env` file. It is excluded by `.gitignore`.
-
----
-
-## 🖥️ Running the Application
-
-Launch the Streamlit app:
-
+### 3. Run the App
 ```bash
 streamlit run app.py
 ```
 
-Once started, open your browser to the local URL (typically `http://localhost:8501`).
+---
 
-### How to Use:
-1. Paste a public GitHub issue link (e.g., `https://github.com/pallets/flask/issues/5000`).
-2. Click **Generate Guide**.
-3. View the repository summary, plain-English overview, verified files to explore, step-by-step guidance, and ready-to-use PR draft.
-4. Click **← Analyze another issue** when finished.
+## Offline Demo Mode
+
+No API key or Wi-Fi is required to explore the complete workflow:
+1. Launch `streamlit run app.py`.
+2. Click **⚡ Offline Demo**.
+3. The app loads the sanitized fixture for `pallets/flask#4989` (`demo_fixture.py`) with zero network calls and zero LLM calls.
+4. Fixture provenance is explicitly labeled, patch applicability is checked locally via `git apply --check`, and runtime test results remain honestly marked **`NOT RUN`**.
 
 ---
 
-## 🧪 Running Automated Tests
+## Example End-to-End Workflow
 
-The test suite thoroughly mocks external GitHub and GenAI API calls, requiring no live credentials to execute.
+1. **Issue Input**: Paste `https://github.com/pallets/flask/issues/4989` and click **Generate Guide** (or use **⚡ Offline Demo**).
+2. **Issue Analysis**: Inspect pre-check alerts (open/closed, assignees, claiming comments, related PRs, missing `CONTRIBUTING.md`, >12 months inactivity), difficulty rating, and evidence breakdown.
+3. **Repository Context**: Review repository language, stars, license, default branch, and any context truncation warnings.
+4. **Agent Plan & Files to Investigate**: Review numbered steps and verified file paths (distinguishing tree existence from inspected content).
+5. **Proposed Changes**: Review the unified diff and its `git apply --check` exit status and scope.
+6. **Test Results**: Optionally approve an allowlisted test command in local mode (or see `NOT RUN` when skipped or on Cloud).
+7. **Final Report**: Download the 11-section `contribution-report-*.md` file and use the text-only suggested Git commands and beginner checklist.
 
-Run all tests with:
+---
+
+## Cloud vs. Local Execution Feature Table
+
+| Capability | Streamlit Community Cloud | Local Execution |
+| :--- | :---: | :---: |
+| Issue URL analysis & pre-checks | Yes | Yes |
+| Offline Demo mode | Yes | Yes |
+| Agent loop & evidence-labeled plan | Yes | Yes |
+| Unified diff generation & `git apply --check` | Yes (shallow temp clone) | Yes (shallow temp clone) |
+| Approved local test execution (`local_validator.py`) | **Disabled** (detected & blocked) | **Yes** (with explicit checkbox approval) |
+| Downloadable 11-section Markdown report | Yes | Yes |
+
+---
+
+## Security Limitations & Approval Boundaries
+
+* **URL & Path Enforcement**: Only `https://github.com/.../issues/<id>` URLs (no credentials, non-443 ports, or lookalike hosts) are accepted. File paths and patch targets reject `../` traversal, absolute paths, null bytes, binary patches, `.git/`, `.github/workflows/`, and `.env*`.
+* **Untrusted Data Isolation**: Issue bodies, comments, READMEs, and repository files are wrapped in sanitized `<untrusted_*>` delimiters and treated strictly as data.
+* **Tool Permission Enforcement**: Enforced in Python (`Permission.READ_ONLY` vs `Permission.NEEDS_APPROVAL`); the model cannot run shell commands or modify its own budget or permissions.
+* **Secret Redaction**: Tokens (`ghp_`, `github_pat_`, `AIza...`, `Bearer ...`) are redacted from logs, UI errors, test outputs, and downloaded reports.
+* **Local Test Isolation Limits**: `local_validator.py` runs only static allowlisted commands (`shell=False`) inside a fresh temporary clone with API keys/tokens stripped from the subprocess environment and guaranteed `finally` cleanup. **Network access is NOT kernel-isolated** on standard local OS environments; test code could still attempt outbound network connections unless run in an OS/container sandbox.
+* **No Automatic Git Writes**: Never installs packages automatically, commits, pushes branches, or opens pull requests.
+
+---
+
+## Testing & Evaluation Commands
+
+All automated tests mock GitHub and GenAI API calls and run offline:
 
 ```bash
+# Run full automated test suite
 pytest tests -v
+
+# Run deterministic 5-issue offline evaluation
+python eval/evaluate.py
 ```
-
-### Tested Capabilities:
-* ✅ Valid GitHub issue URL parsing (standard, trailing slashes, fragments, query strings).
-* ✅ Invalid URL handling (non-GitHub hosts, malformed formats).
-* ✅ Explicit pull request URL rejection (`/pull/...`).
-* ✅ Successful issue metadata extraction.
-* ✅ GitHub HTTP 404, 401, 403, and 429 rate limit handling.
-* ✅ Missing or unencoded README fallbacks.
-* ✅ Default branch and recursive file-tree retrieval.
-* ✅ Strict model-suggested path verification against the actual repository tree.
-* ✅ Gemma prompt isolation and boundary containment against prompt injection.
-* ✅ Model response validation, markdown codeblock extraction, and malformed JSON rejection.
-* ✅ Missing credential detection and friendly error messaging.
-* ✅ Model availability verification and API quota exhaustion handling.
-
----
-
-## 🔒 Security & Reliability
-
-* **Strict Path Verification**: Model suggestions are never displayed blindly. Every path is checked against the repository's fetched tree; non-existent suggestions are discarded.
-* **Prompt Injection Defense**: Issue descriptions and README files are treated as untrusted data and wrapped in isolated boundaries (`<untrusted_issue_data>`, `<untrusted_readme>`).
-* **Zero Code Execution**: Repository code is never downloaded or executed on the user's system.
-* **Credential Protection**: Secrets and tokens are never printed in logs or displayed in client interfaces.
-* **Graceful Degradation**: Handles truncated file trees, missing READMEs, and API rate limits without crashing.
-
----
-
-## ⚠️ Limitations
-
-* **Public Repositories**: Designed for public repositories. Private repositories require a configured `GITHUB_TOKEN` with repository read permissions.
-* **Monorepos & Massive Trees**: GitHub limits recursive tree queries to 100,000 entries. For ultra-large monorepos, the candidate selector prioritizes the most relevant source files.
-* **Rate Limits**: Unauthenticated GitHub requests are limited by GitHub to 60 requests/hour per IP. Add a `GITHUB_TOKEN` to unlock 5,000 requests/hour.
-
----
-
-## 🤝 Contributing
-
-1. Fork the repository.
-2. Create a feature branch: `git checkout -b feature/improvement`.
-3. Ensure all tests pass: `pytest tests -v`.
-4. Commit your changes: `git commit -m "feat: improve guide parsing"`.
-5. Open a Pull Request!

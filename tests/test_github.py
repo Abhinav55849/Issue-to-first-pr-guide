@@ -7,14 +7,17 @@ import requests
 
 from github_utils import (
     build_github_file_url,
+    fetch_file,
     filter_valid_files,
     get_file_tree,
     get_issue,
     get_readme,
     github_get,
+    is_allowed_download_url,
     normalize_path,
     parse_issue_url,
     select_candidate_files,
+    validate_repo_identity,
 )
 
 
@@ -55,7 +58,7 @@ def test_parse_issue_url_invalid():
     with pytest.raises(ValueError, match="Invalid host"):
         parse_issue_url("https://gitlab.com/owner/repo/issues/123")
 
-    with pytest.raises(ValueError, match="Invalid host"):
+    with pytest.raises(ValueError, match="Only HTTPS"):
         parse_issue_url("not a url at all")
 
     with pytest.raises(ValueError, match="Invalid GitHub issue URL format"):
@@ -181,7 +184,10 @@ def test_get_file_tree(mock_github_get):
             return {"default_branch": "develop"}
         if endpoint == "repos/owner/repo/branches/develop":
             return {"commit": {"sha": "abc123sha"}}
-        if endpoint == "repos/owner/repo/git/trees/abc123sha?recursive=1":
+        if endpoint in (
+            "repos/owner/repo/git/trees/abc123sha?recursive=1",
+            "repos/owner/repo/git/trees/abc123sha",
+        ):
             return {
                 "truncated": False,
                 "tree": [
@@ -273,3 +279,43 @@ def test_normalize_path():
     """Test path normalization."""
     assert normalize_path("./src\\module/file.py") == "src/module/file.py"
     assert normalize_path("/deep/path.ts") == "deep/path.ts"
+
+
+def test_validate_repo_identity():
+    """Owner and repo slugs must reject path fragments."""
+    assert validate_repo_identity("pallets", "flask")
+    assert not validate_repo_identity("pallets/flask", "flask")
+    assert not validate_repo_identity("pallets", "../flask")
+    assert not validate_repo_identity("", "flask")
+
+
+def test_is_allowed_download_url():
+    """Only HTTPS GitHub content hosts are accepted."""
+    assert is_allowed_download_url(
+        "https://raw.githubusercontent.com/pallets/flask/main/README.md"
+    )
+    assert not is_allowed_download_url("https://evil.example/README.md")
+    assert not is_allowed_download_url("http://raw.githubusercontent.com/x/y")
+
+
+@patch("github_utils.requests.get")
+@patch("github_utils.github_get")
+def test_fetch_file_refuses_redirect_off_allowlist(mock_github_get, mock_get):
+    """Raw downloads must not follow redirects to non-GitHub hosts."""
+    mock_github_get.return_value = {
+        "type": "file",
+        "size": 12,
+        "content": "",
+        "download_url": "https://raw.githubusercontent.com/pallets/flask/main/README.md",
+    }
+    redirect = MagicMock()
+    redirect.is_redirect = True
+    redirect.status_code = 302
+    redirect.headers = {"Location": "https://evil.example/steal"}
+    mock_get.return_value = redirect
+
+    with pytest.raises(RuntimeError, match="non-GitHub host"):
+        fetch_file("pallets", "flask", "README.md")
+
+    assert mock_get.call_count == 1
+    assert mock_get.call_args.kwargs.get("allow_redirects") is False

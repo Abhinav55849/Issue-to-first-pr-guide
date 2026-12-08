@@ -13,6 +13,7 @@ from llm import (
     get_api_key,
     get_configured_model,
     get_gemma_client,
+    generate_content_with_fallback,
     parse_and_validate_response,
     verify_model_availability,
 )
@@ -254,3 +255,71 @@ def test_generate_contribution_guide_empty_response(mock_get_client):
 
     with pytest.raises(RuntimeError, match="empty response"):
         generate_contribution_guide(issue_data, "README", ["src/a.py"], api_key="test-key")
+
+
+@pytest.mark.parametrize("status, message, expected", [
+    (503, "Service unavailable", "temporarily unavailable"),
+    (429, "Too many requests", "rate limit or quota exceeded"),
+    (504, "deadline exceeded", "timed out"),
+])
+def test_transient_errors_retry_with_limit_and_friendly_error(monkeypatch, status, message, expected):
+    import llm
+
+    monkeypatch.delenv("GEMMA_FALLBACK_MODEL", raising=False)
+    monkeypatch.setattr(llm.time, "sleep", lambda _delay: None)
+    client = MagicMock()
+    error = Exception(message)
+    error.status_code = status
+    client.models.generate_content.side_effect = error
+    with pytest.raises(RuntimeError, match=expected):
+        generate_content_with_fallback(client, "primary", contents="x")
+    assert client.models.generate_content.call_count == llm.MAX_TRANSIENT_RETRIES + 1
+
+
+def test_invalid_key_is_not_retried(monkeypatch):
+    import llm
+
+    monkeypatch.delenv("GEMMA_FALLBACK_MODEL", raising=False)
+    client = MagicMock()
+    error = Exception("invalid api key")
+    error.status_code = 401
+    client.models.generate_content.side_effect = error
+    with pytest.raises(RuntimeError, match="authentication failed"):
+        generate_content_with_fallback(client, "primary", contents="x")
+    client.models.generate_content.assert_called_once()
+
+
+def test_retry_after_header_is_respected(monkeypatch):
+    import llm
+
+    monkeypatch.delenv("GEMMA_FALLBACK_MODEL", raising=False)
+    delays = []
+    monkeypatch.setattr(llm.time, "sleep", delays.append)
+    client = MagicMock()
+    response = MagicMock()
+    response.headers = {"Retry-After": "3"}
+    error = Exception("503 unavailable")
+    error.status_code = 503
+    error.response = response
+    client.models.generate_content.side_effect = [error, MagicMock(text="ok")]
+    result, model = generate_content_with_fallback(client, "primary", contents="x")
+    assert result.text == "ok"
+    assert model == "primary"
+    assert delays == [3.0]
+
+
+def test_fallback_only_uses_explicit_configured_model(monkeypatch):
+    import llm
+
+    monkeypatch.setenv("GEMMA_FALLBACK_MODEL", "approved-fallback")
+    monkeypatch.setattr(llm.time, "sleep", lambda _delay: None)
+    client = MagicMock()
+    unavailable = Exception("503 unavailable")
+    unavailable.status_code = 503
+    client.models.generate_content.side_effect = [unavailable] * 3 + [MagicMock(text="ok")]
+    response, model = generate_content_with_fallback(client, "primary", contents="x")
+    assert response.text == "ok"
+    assert model == "approved-fallback"
+    assert [call.kwargs["model"] for call in client.models.generate_content.call_args_list] == [
+        "primary", "primary", "primary", "approved-fallback"
+    ]
