@@ -10,6 +10,14 @@ Design principles:
  - Untrusted data (issue body, file content, comments) is always wrapped in
    clearly delimited blocks before being sent to the model.
  - Secrets are never logged or surfaced to the model.
+
+Token-budget changes (to avoid provider rate limits):
+ - Tool results are capped at MAX_TOOL_RESULT_CHARS before entering context.
+ - README / CONTRIBUTING / fetched files use small per-tool caps.
+ - File tree is limited to the top 80 ranked candidates.
+ - Older tool results are sent to the model as short stubs
+   (full history is still kept on AgentState for auditing).
+ - A small delay is inserted between model calls.
 """
 
 from __future__ import annotations
@@ -17,7 +25,9 @@ from __future__ import annotations
 import html as html_module
 import json
 import logging
+import os
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -35,6 +45,19 @@ from llm import extract_json_str, generate_content_with_fallback, get_provider, 
 # ---------------------------------------------------------------------------
 
 logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Token-budget settings (tune via .env without touching code)
+# ---------------------------------------------------------------------------
+
+MAX_TOOL_RESULT_CHARS = int(os.getenv("MAX_TOOL_RESULT_CHARS", 4000))   # any tool result sent to the model
+README_MAX_CHARS = int(os.getenv("README_MAX_CHARS", 3000))
+CONTRIBUTING_MAX_CHARS = int(os.getenv("CONTRIBUTING_MAX_CHARS", 3000))
+FETCH_FILE_MAX_CHARS = int(os.getenv("FETCH_FILE_MAX_CHARS", 6000))
+FILE_TREE_MAX_FILES = int(os.getenv("FILE_TREE_MAX_FILES", 80))
+KEEP_FULL_TOOL_RESULTS = int(os.getenv("KEEP_FULL_TOOL_RESULTS", 2))     # newest N results sent in full
+OLD_RESULT_STUB_CHARS = int(os.getenv("OLD_RESULT_STUB_CHARS", 400))     # older results trimmed to this
+AGENT_CALL_DELAY_SECONDS = float(os.getenv("AGENT_CALL_DELAY_SECONDS", 2))
 
 # ---------------------------------------------------------------------------
 # Enums
@@ -95,7 +118,7 @@ class ToolDef:
     permission: Permission
     params: list[ToolParam]
     handler: Callable  # ``(AgentState, **kwargs) -> ToolResult``
-    max_output_chars: int = 50_000
+    max_output_chars: int = 12_000  # CHANGED: was 50_000
 
 
 # ---------------------------------------------------------------------------
@@ -188,6 +211,7 @@ _SECRET_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"gho_[A-Za-z0-9_]{36,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{22,}"),
     re.compile(r"AIza[A-Za-z0-9\-_]{35,}"),
+    re.compile(r"gsk_[A-Za-z0-9]{20,}"),  # CHANGED: also redact Groq keys
     re.compile(r"Bearer\s+[A-Za-z0-9\-_.~+/]+=*", re.IGNORECASE),
     re.compile(r"sk-[A-Za-z0-9]{20,}"),
     re.compile(r"xox[bpors]-[A-Za-z0-9\-]{10,}"),
@@ -218,7 +242,8 @@ def format_tool_result_for_context(tool_name: str, result: ToolResult) -> str:
         data_str = json.dumps(result.data, indent=2, default=str) if not isinstance(result.data, str) else result.data
         data_str = redact_sensitive_data(data_str)
         data_str = github_utils.sanitize_untrusted_delimiters(data_str)
-        data_str, was_truncated = truncate_content(data_str)
+        # CHANGED: use the small per-result cap instead of the 50k default
+        data_str, was_truncated = truncate_content(data_str, MAX_TOOL_RESULT_CHARS)
         if was_truncated:
             parts.append("[NOTE: Output was truncated due to length.]")
         escaped_name = html_module.escape(tool_name)
@@ -231,6 +256,41 @@ def format_tool_result_for_context(tool_name: str, result: ToolResult) -> str:
 
     parts.append("</tool_result>")
     return "\n".join(parts)
+
+
+def _compact_for_model(
+    history: list[dict],
+    keep_full: int = KEEP_FULL_TOOL_RESULTS,
+    stub_chars: int = OLD_RESULT_STUB_CHARS,
+) -> list[dict]:
+    """Return a copy of *history* where older tool results are trimmed to short stubs.
+
+    The original ``state.conversation_history`` is NOT modified, so the full
+    audit trail is preserved.  Only the newest *keep_full* tool results are
+    sent to the model in full.
+    """
+
+    def is_tool_result(msg: dict) -> bool:
+        groq_msg = msg.get("_groq_message")
+        if groq_msg:
+            return groq_msg.get("role") == "tool"
+        return msg.get("role") == "user" and str(msg.get("content", "")).startswith("<tool_result")
+
+    tool_indexes = [i for i, m in enumerate(history) if is_tool_result(m)]
+    old_indexes = set(tool_indexes[:-keep_full]) if keep_full > 0 else set(tool_indexes)
+
+    compacted: list[dict] = []
+    for i, msg in enumerate(history):
+        if i in old_indexes:
+            msg = dict(msg)
+            if "_groq_message" in msg:
+                groq_msg = dict(msg["_groq_message"])
+                groq_msg["content"] = str(groq_msg.get("content", ""))[:stub_chars] + "\n...[older result trimmed]"
+                msg["_groq_message"] = groq_msg
+            else:
+                msg["content"] = str(msg.get("content", ""))[:stub_chars] + "\n...[older result trimmed]"
+        compacted.append(msg)
+    return compacted
 
 
 # ---------------------------------------------------------------------------
@@ -314,7 +374,7 @@ def _handle_get_readme(state: AgentState, *, owner: str, repo: str) -> ToolResul
         return rejected
     try:
         content = github_utils.get_readme(state.owner, state.repo, token=state.token)
-        safe, was_truncated = truncate_content(content)
+        safe, was_truncated = truncate_content(content, README_MAX_CHARS)  # CHANGED
         state.readme_content = safe
         if was_truncated:
             _record_omission(state, "README.md was truncated to fit context budget.")
@@ -330,7 +390,7 @@ def _handle_get_contributing(state: AgentState, *, owner: str, repo: str) -> Too
         return rejected
     try:
         content = github_utils.get_contributing(state.owner, state.repo, token=state.token)
-        safe, was_truncated = truncate_content(content)
+        safe, was_truncated = truncate_content(content, CONTRIBUTING_MAX_CHARS)  # CHANGED
         state.contributing_content = safe
         if was_truncated:
             _record_omission(state, "CONTRIBUTING guide was truncated to fit context budget.")
@@ -354,7 +414,7 @@ def _handle_get_file_tree(state: AgentState, *, owner: str, repo: str) -> ToolRe
             paths,
             issue_title=issue_title,
             issue_body=issue_body,
-            max_files=500,
+            max_files=FILE_TREE_MAX_FILES,  # CHANGED: was 500
         )
         summary = {
             "total_files": len(paths),
@@ -429,7 +489,7 @@ def _handle_fetch_file(
         content = github_utils.fetch_file(
             state.owner, state.repo, clean_path, token=state.token
         )
-        safe, was_truncated = truncate_content(content)
+        safe, was_truncated = truncate_content(content, FETCH_FILE_MAX_CHARS)  # CHANGED
         state.fetched_files[clean_path] = safe
         if was_truncated:
             _record_omission(state, f"File '{clean_path}' was truncated to fit context budget.")
@@ -1058,6 +1118,8 @@ ITERATION BUDGET
 You have a maximum of **8 iterations** (tool calls).  Be efficient:
 - Batch related information gathering early.
 - Do not re-fetch data you already have.
+- Older tool results may be shortened in later turns; rely on your own
+  earlier notes instead of re-fetching them.
 - Always end with summarize_results before the budget runs out.
 
 ═══════════════════════════════════════════
@@ -1469,9 +1531,14 @@ def run_agent(
         state.iteration = iteration + 1
         _notify_status(state, f"Iteration {state.iteration}/{state.max_iterations}")
 
+        # CHANGED: small pause between model calls to stay under per-minute limits
+        if iteration > 0 and AGENT_CALL_DELAY_SECONDS > 0:
+            time.sleep(AGENT_CALL_DELAY_SECONDS)
+
         # -- 4a. Call model ----------------------------------------------------
         genai_contents: list[types.Content] = []
-        for msg in state.conversation_history:
+        # CHANGED: send a compacted copy; full history stays in state for auditing
+        for msg in _compact_for_model(state.conversation_history):
             if selected_provider == "groq" and "_groq_message" in msg:
                 genai_contents.append(msg)
                 continue
